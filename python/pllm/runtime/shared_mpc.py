@@ -4,7 +4,7 @@ import hashlib
 import json
 import secrets
 import sqlite3
-from math import ceil, log2
+from math import ceil, log2, prod
 from dataclasses import dataclass
 from pathlib import Path
 from threading import Lock
@@ -13,6 +13,7 @@ from typing import Any, Protocol, Sequence
 import msgpack
 import numpy as np
 
+from pllm.runtime.shared_carry import carry_tree_schedule
 from pllm.runtime.shared_dpf import PointKeyDealer, PointKeyShare
 
 
@@ -346,17 +347,9 @@ class OpeningFrame:
             raise SharedMPCError("opening frame tensors are invalid")
 
     def pack(self) -> bytes:
-        return msgpack.packb(
-            {
-                "v": 1,
-                "s": self.session_id,
-                "o": self.operation_id,
-                "p": self.party,
-                "h": self.d.shape,
-                "d": self.d.tobytes(),
-                "e": self.e.tobytes(),
-            },
-            use_bin_type=True,
+        return _pack_ring_opening(
+            self.session_id, self.operation_id, self.party, self.d.shape,
+            {"d": self.d.tobytes(), "e": self.e.tobytes()},
         )
 
     @classmethod
@@ -411,16 +404,9 @@ class ValueOpeningFrame:
             raise SharedMPCError("value opening tensor is invalid")
 
     def pack(self) -> bytes:
-        return msgpack.packb(
-            {
-                "v": 1,
-                "s": self.session_id,
-                "o": self.operation_id,
-                "p": self.party,
-                "h": self.value.shape,
-                "x": self.value.tobytes(),
-            },
-            use_bin_type=True,
+        return _pack_ring_opening(
+            self.session_id, self.operation_id, self.party, self.value.shape,
+            {"x": self.value.tobytes()},
         )
 
     @classmethod
@@ -451,6 +437,28 @@ class ValueOpeningFrame:
             )
         except (KeyError, TypeError, ValueError, msgpack.ExtraData, msgpack.FormatError) as exc:
             raise SharedMPCError("value opening frame is malformed") from exc
+
+
+def _pack_ring_opening(
+    session_id: str, operation_id: str, party: int, shape: tuple[int, ...], fields: dict[str, bytes],
+) -> bytes:
+    return msgpack.packb(
+        {"v": 1, "s": session_id, "o": operation_id, "p": party, "h": shape, **fields},
+        use_bin_type=True,
+    )
+
+
+def ring_opening_payload_bytes(
+    session_id: str, operation_id: str, party: int, shape: tuple[int, ...], *, multiply: bool,
+) -> int:
+    """Exact opening envelope length without allocating the ring arrays."""
+    fields = {"d": b"", "e": b""} if multiply else {"x": b""}
+    body_bytes = prod(shape) * 8
+    # Empty binary fields already use a two-byte bin8 header.
+    header_growth = 0 if body_bytes < 256 else 1 if body_bytes < 65_536 else 3
+    return len(_pack_ring_opening(session_id, operation_id, party, shape, fields)) + len(fields) * (
+        body_bytes + header_growth
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -1231,13 +1239,15 @@ class ReferenceDealer:
         for slot in slots:
             if (
                 not isinstance(slot, ExactSessionSlot) or not slot.operation_id
-                or slot.operation_id in seen or slot.method not in ("beaver", "fss", "hybrid")
+                or slot.operation_id in seen
+                or slot.method not in ("beaver", "fss", "hybrid", "hybrid_tree")
                 or type(slot.bits) is not int or not 0 < slot.bits < 63
                 or (slot.method == "fss" and slot.bits > 10)
                 or type(slot.low_bits) is not int
-                or (slot.method != "hybrid" and slot.low_bits != 0)
-                or (slot.method == "hybrid" and not 1 <= slot.low_bits <= 10)
-                or (slot.method == "hybrid" and slot.low_bits >= slot.bits)
+                or (slot.method in ("beaver", "fss") and slot.low_bits != 0)
+                or (slot.method in ("hybrid", "hybrid_tree") and not 1 <= slot.low_bits < slot.bits)
+                or slot.low_bits > 10
+                or (slot.method == "hybrid_tree" and slot.bits <= 10)
             ):
                 raise SharedMPCError("exact session contains invalid correlation slot")
             seen.add(slot.operation_id)
@@ -1246,14 +1256,18 @@ class ReferenceDealer:
             total += elements
             if total > self.opened_element_budget:
                 raise SharedMPCError("exact session aggregate opening budget exceeded")
-            if slot.method in ("fss", "hybrid"):
+            if slot.method in ("fss", "hybrid", "hybrid_tree"):
                 low = slot.bits if slot.method == "fss" else slot.low_bits
                 key_bytes = elements * (17 + 17 * low)
                 keys += key_bytes
                 if key_bytes > 32 * 1024 * 1024:
                     raise SharedMPCError("exact session FSS stage key budget exceeded")
                 # Four ring shares, one bit share, high mask bits and their Beaver triples.
-                body += elements * (33 + 8 * (slot.bits - low) + 24 * (slot.bits - low)) + key_bytes
+                high = slot.bits - low
+                products = high
+                if slot.method == "hybrid_tree":
+                    products = sum(dims[0] for _, dims in carry_tree_schedule(slot.operation_id, shape, high))
+                body += elements * (33 + 8 * high + 24 * products) + key_bytes
             else:
                 # Mask, shifted mask, sign, low mask bits, and one triple per carry step.
                 body += elements * (8 * (3 + slot.bits) + 24 * (slot.bits - 1))
@@ -1433,6 +1447,7 @@ class ReferenceDealer:
         *,
         bits: int,
         low_bits: int | None = None,
+        carry_tree: bool = False,
     ) -> tuple[FssTruncationMaskShare, FssTruncationMaskShare]:
         target = _shape(shape)
         if low_bits is None:
@@ -1442,6 +1457,7 @@ class ReferenceDealer:
             or not 0 < bits < 63 or type(low_bits) is not int
             or not 0 < low_bits <= min(bits, 10)
             or (bits <= 10 and low_bits != bits)
+            or (carry_tree and bits <= 10)
         ):
             raise SharedMPCError("FSS truncation mask identifier or bit width is invalid")
         elements = _bounded_elements(target, 1_048_576 // bits)
@@ -1450,9 +1466,8 @@ class ReferenceDealer:
         # Bound all key material before creating any prefix or reserving identity.
         if elements * (17 + 17 * low_bits) > 32 * 1024 * 1024:
             raise SharedMPCError("FSS truncation key body exceeds stage budget")
-        self._expect_exact_slot(
-            target, mask_id, bits, "fss" if low_bits == bits else "hybrid", low_bits if low_bits != bits else 0,
-        )
+        method = "hybrid_tree" if carry_tree else "hybrid" if low_bits < bits else "fss"
+        self._expect_exact_slot(target, mask_id, bits, method, low_bits if low_bits < bits else 0)
         self._reserve_exact(elements, mask_id)
         mask = _random_ring(target)
         shifted = mask >> np.uint64(bits)

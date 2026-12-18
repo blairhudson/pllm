@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from math import prod
 from typing import Sequence
 
 import numpy as np
 
+from .shared_carry import carry_tree_schedule
 from .shared_dpf import DpfReferenceError, pack_bit_shares, unpack_bit_shares
 from .shared_mlp import SharedMLPWeights
 from .shared_mpc import (
@@ -20,6 +22,7 @@ from .shared_mpc import (
     SharedTensor,
     TruncationMaskShare,
     ValueOpeningFrame,
+    ring_opening_payload_bytes,
 )
 from .shared_session import SharedPeerConnection
 
@@ -44,6 +47,7 @@ class LocalPreprocessingInventory(PreprocessingSource):
         self._max_fss_key_bytes = max_fss_key_bytes
         self._cancelled = False
         self.exact_admission: ExactSessionAdmission | None = None
+        self._tree_slots: set[str] = set()
 
     def add_triple(self, operation_id: str, triple: BeaverTripleShare) -> None:
         self._require_space(operation_id)
@@ -88,20 +92,23 @@ class LocalPreprocessingInventory(PreprocessingSource):
             or self._masks
         ):
             raise SharedMPCError("exact session material does not match admission")
+        tree_slots = set()
         for slot in admission.slots:
-            if slot.method in ("fss", "hybrid"):
+            if slot.method in ("fss", "hybrid", "hybrid_tree"):
                 mask = self._fss_masks.get(slot.operation_id)
                 if mask is None or mask.comparison_bits != (
                     slot.bits if slot.method == "fss" else slot.low_bits
                 ):
                     raise SharedMPCError("FSS comparison width differs from session admission")
-                self.preflight_fss_truncation(
-                    self.session_id, slot.operation_id, slot.shape, self.party, slot.bits,
-                )
+                tree = slot.method == "hybrid_tree"
+                self._preflight_fss_material(slot.operation_id, slot.shape, slot.bits, tree=tree)
+                if tree:
+                    tree_slots.add(slot.operation_id)
             else:
                 self.preflight_exact_truncation(
                     self.session_id, slot.operation_id, slot.shape, self.party, slot.bits,
                 )
+        self._tree_slots = tree_slots
         self.exact_admission = admission
 
     def preflight_fss_truncation(
@@ -115,15 +122,24 @@ class LocalPreprocessingInventory(PreprocessingSource):
         self._require_identity(session_id, party)
         if self._cancelled:
             raise SharedMPCError("preprocessing inventory was cancelled")
+        self._preflight_fss_material(operation_id, tuple(shape), bits, tree=operation_id in self._tree_slots)
+
+    def _preflight_fss_material(
+        self, operation_id: str, shape: tuple[int, ...], bits: int, *, tree: bool,
+    ) -> None:
         mask = self._fss_masks.get(operation_id)
         if (
-            mask is None or mask.value.shape != tuple(shape) or mask.bits != bits
+            mask is None or mask.value.shape != shape or mask.bits != bits
             or any(key.expanded_bytes == 0 for key in mask.comparison_keys)
         ):
             raise SharedMPCError("FSS truncation comparison material is incomplete")
-        for bit in range(mask.comparison_bits, bits):
-            triple = self._triples.get(f"{operation_id}.carry.{bit}")
-            if triple is None or triple.shape != tuple(shape):
+        carries = (
+            carry_tree_schedule(operation_id, shape, bits - mask.comparison_bits) if tree
+            else ((f"{operation_id}.carry.{bit}", shape) for bit in range(mask.comparison_bits, bits))
+        )
+        for name, carry_shape in carries:
+            triple = self._triples.get(name)
+            if triple is None or triple.shape != carry_shape or (tree and triple.triple_id != name):
                 raise SharedMPCError("FSS high-bit carry material is incomplete")
 
     def take_fss_truncation(
@@ -253,7 +269,9 @@ class SharedComputeParty:
     ) -> None:
         if max_opening_elements <= 0:
             raise ValueError("opening element limit must be positive")
-        if truncation not in ("probabilistic", "exact", "fss", "fss_lowbits_exact_highbits"):
+        if truncation not in (
+            "probabilistic", "exact", "fss", "fss_lowbits_exact_highbits", "fss_lowbits_tree_highbits",
+        ):
             raise SharedMPCError("shared truncation method is unsupported")
         if (
             runtime.session_id != peer.state.commitment.session_id
@@ -272,6 +290,13 @@ class SharedComputeParty:
             or admission.schedule_digest != peer.state.commitment.schedule_digest
         ):
             raise SharedMPCError("exact truncation lacks a peer-bound session admission")
+        tree = truncation == "fss_lowbits_tree_highbits"
+        if admission is not None and any(
+            (tree and slot.method not in ("fss", "hybrid_tree"))
+            or (not tree and slot.method == "hybrid_tree")
+            for slot in admission.slots
+        ):
+            raise SharedMPCError("party truncation method differs from tree session admission")
         self.runtime = runtime
         self.peer = peer
         self.preprocessing = preprocessing
@@ -319,7 +344,7 @@ class SharedComputeParty:
             return await self.truncate_exact(
                 value, operation_id, bits=bits, signed_bound=signed_bound
             )
-        if self.truncation_method in ("fss", "fss_lowbits_exact_highbits"):
+        if self.truncation_method in ("fss", "fss_lowbits_exact_highbits", "fss_lowbits_tree_highbits"):
             return await self.truncate_fss(
                 value, operation_id, bits=bits, signed_bound=signed_bound
             )
@@ -417,14 +442,16 @@ class SharedComputeParty:
         await self.peer.handshake()
         mask: FssTruncationMaskShare | None = None
         try:
+            tree = self.truncation_method == "fss_lowbits_tree_highbits"
             if (
-                self.truncation_method not in ("fss", "fss_lowbits_exact_highbits")
+                (not tree and self.truncation_method not in ("fss", "fss_lowbits_exact_highbits"))
                 or (self.truncation_method == "fss" and bits > 10)
             ):
                 raise SharedMPCError("FSS truncation is not selected for this shift width")
             self.preprocessing.preflight_fss_truncation(
                 self.runtime.session_id, operation_id, value.shape, self.runtime.party, bits
             )
+            levels = self._preflight_tree_openings(operation_id, value.shape, bits) if tree else ()
             mask = self.preprocessing.take_fss_truncation(
                 self.runtime.session_id, operation_id, value.shape, self.runtime.party, bits
             )
@@ -454,13 +481,16 @@ class SharedComputeParty:
                 dtype=np.uint64,
             ).reshape(opened.shape)
             carry = self.runtime.fss_carry_share(state, opened, public_bit)
-            for bit in range(mask.comparison_bits, bits):
-                mask_bit = SharedTensor(
-                    self.runtime.session_id, f"{operation_id}.mask_bit.{bit}", self.runtime.party,
-                    np.ascontiguousarray(mask.high_bit_shares[..., bit - mask.comparison_bits]), 1,
-                )
-                product = await self.multiply(carry, mask_bit, f"{operation_id}.carry.{bit}")
-                carry = self.runtime.exact_carry_bit(state, opened, carry, product, bit)
+            if levels:
+                carry = await self._reduce_high_borrow(carry, opened, mask, levels)
+            else:
+                for bit in range(mask.comparison_bits, bits):
+                    mask_bit = SharedTensor(
+                        self.runtime.session_id, f"{operation_id}.mask_bit.{bit}", self.runtime.party,
+                        np.ascontiguousarray(mask.high_bit_shares[..., bit - mask.comparison_bits]), 1,
+                    )
+                    product = await self.multiply(carry, mask_bit, f"{operation_id}.carry.{bit}")
+                    carry = self.runtime.exact_carry_bit(state, opened, carry, product, bit)
             return self.runtime.finish_exact_truncate(
                 state, opened, carry, f"{operation_id}.result"
             )
@@ -471,6 +501,75 @@ class SharedComputeParty:
             self.preprocessing.cancel()
             self.peer.state.abort(f"shared FSS truncation failed: {type(exc).__name__}")
             raise
+
+    def _preflight_tree_openings(
+        self, operation_id: str, shape: tuple[int, ...], bits: int,
+    ) -> tuple[tuple[str, tuple[int, ...]], ...]:
+        admission = self.preprocessing.exact_admission
+        assert admission is not None
+        slot = next((s for s in admission.slots if s.operation_id == operation_id), None)
+        if slot is None or slot.shape != shape or slot.bits != bits:
+            raise SharedMPCError("FSS truncation differs from tree session admission")
+        low = slot.low_bits or bits
+        levels = tuple(carry_tree_schedule(operation_id, shape, bits - low))
+        for name, dims in ((operation_id, shape), *levels):
+            if (
+                prod(dims) > self.max_opening_elements
+                or ring_opening_payload_bytes(
+                    self.runtime.session_id, name, self.runtime.party, dims, multiply=name != operation_id,
+                ) > self.peer.max_payload_bytes
+            ):
+                raise SharedMPCError("FSS tree opening exceeds peer element or payload limit")
+        return levels
+
+    async def _reduce_high_borrow(
+        self, carry: SharedTensor, opened: np.ndarray, mask: FssTruncationMaskShare,
+        levels: tuple[tuple[str, tuple[int, ...]], ...],
+    ) -> SharedTensor:
+        # Each high bit maps b to G + P*b. The initial low borrow is
+        # a constant map, so the leftmost segment never needs a P share.
+        bits = np.arange(mask.comparison_bits, mask.bits, dtype=np.uint64)
+        z = (opened[..., None] >> bits) & np.uint64(1)
+        r = mask.high_bit_shares
+        generate = (np.uint64(1) - z) * r
+        propagate = np.where(z, r, -r)
+        if self.runtime.party == 0:
+            propagate += np.uint64(1) - z
+        g = [carry.values, *np.moveaxis(generate, -1, 0)]
+        p = [None, *np.moveaxis(propagate, -1, 0)]
+        for level, (name, _) in enumerate(levels):
+            low = g[:-1:2]
+            high = g[1::2]
+            high_propagate = p[1::2]
+            low_propagate = p[2:-1:2]
+            pairs = len(high)
+            # Compose higher after lower: G' = G_hi + P_hi*G_lo,
+            # P' = P_hi*P_lo. At leaves G_lo = (1-z_lo)*(1-P_lo),
+            # so all but the leftmost G product use P_hi - P' locally.
+            if level == 0:
+                left, right = high_propagate, [low[0], *low_propagate]
+            else:
+                left, right = high_propagate + high_propagate[1:], low + low_propagate
+            left_batch = np.ascontiguousarray(np.stack(left))
+            right_batch = np.ascontiguousarray(np.stack(right))
+            products = (await self.multiply(
+                SharedTensor(carry.session_id, f"{name}.left", carry.party, left_batch, 1),
+                SharedTensor(carry.session_id, f"{name}.right", carry.party, right_batch, 1),
+                name,
+            )).values
+            if level == 0:
+                propagated = products[1:]
+                public_zero = np.uint64(1) - np.moveaxis(z[..., 1:2 * pairs - 1:2], -1, 0)
+                generated = [products[0], *((left_batch[1:] - propagated) * public_zero)]
+            else:
+                generated, propagated = products[:pairs], products[pairs:]
+            tail = len(g) % 2
+            g = [h + product for h, product in zip(high, generated, strict=True)] + g[len(g) - tail:]
+            p = [None, *propagated, *p[len(p) - tail:]]
+        return SharedTensor(
+            carry.session_id, f"{mask.mask_id}.carry.tree.result", carry.party,
+            np.ascontiguousarray(g[0]), 1,
+        )
 
     async def quantized_linear(
         self,

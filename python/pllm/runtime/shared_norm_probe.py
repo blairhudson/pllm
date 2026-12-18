@@ -13,6 +13,7 @@ from uuid import uuid4
 
 import numpy as np
 
+from .shared_carry import carry_tree_schedule
 from .shared_mpc import (
     ExactSessionSlot,
     ExactTruncationMaskShare,
@@ -26,7 +27,7 @@ from .shared_norm import NetworkSharedRMSNorm, RMSNormApproximation
 from .shared_party import LocalPreprocessingInventory, SharedComputeParty
 from .shared_session import SharedPeerConnection, SharedSessionCommitment, SharedSessionState
 
-Truncation = Literal["beaver", "fss", "hybrid"]
+Truncation = Literal["beaver", "fss", "hybrid", "hybrid_tree"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -127,16 +128,23 @@ def exact_probe_schedule(schedule, truncation: Truncation):
     for name, dims, bits in schedule:
         if truncation == "fss" and bits > 10:
             raise SharedMPCError(f"pure FSS rejects {name}: shift {bits} exceeds 10 bits")
-        if truncation == "hybrid":
-            slot = ExactSessionSlot(name, dims, bits, "fss" if bits <= 10 else "hybrid",
+        if truncation in ("hybrid", "hybrid_tree"):
+            slot = ExactSessionSlot(name, dims, bits, "fss" if bits <= 10 else truncation,
                                     0 if bits <= 10 else 8)
         else:
             slot = ExactSessionSlot(name, dims, bits, truncation)
         slots.append(slot)
-        start_bit = 1 if slot.method == "beaver" else slot.low_bits or slot.bits
-        for bit in range(start_bit, bits):
-            carries[f"{name}.carry.{bit}"] = dims
+        carries.update(_probe_carry_schedule(slot))
     return tuple(slots), carries
+
+
+def _probe_carry_schedule(slot: ExactSessionSlot):
+    if slot.method == "hybrid_tree":
+        yield from carry_tree_schedule(slot.operation_id, slot.shape, slot.bits - slot.low_bits)
+    else:
+        start_bit = 1 if slot.method == "beaver" else slot.low_bits or slot.bits
+        for bit in range(start_bit, slot.bits):
+            yield f"{slot.operation_id}.carry.{bit}", slot.shape
 
 
 def prepare_exact_probe(
@@ -145,6 +153,10 @@ def prepare_exact_probe(
     carries: dict[str, tuple[int, ...]],
 ) -> tuple[_IssuedMaterial, ...]:
     """Count issued array bodies and encoded keys as they enter party inventory."""
+    if any(slot.method == "hybrid_tree" for slot in slots):
+        expected_carries = dict(level for slot in slots for level in _probe_carry_schedule(slot))
+        if expected_carries != carries or core.keys() & carries.keys():
+            raise SharedMPCError("prepared tree carry schedule differs from exact slot")
     issued = (_IssuedMaterial(), _IssuedMaterial())
     for slot in slots:
         if slot.method == "beaver":
@@ -152,6 +164,7 @@ def prepare_exact_probe(
         else:
             pair = dealer.fss_truncation_masks(
                 slot.shape, slot.operation_id, bits=slot.bits, low_bits=slot.low_bits or slot.bits,
+                carry_tree=slot.method == "hybrid_tree",
             )
         for inventory, material, mask in zip(inventories, issued, pair, strict=True):
             material.masks += mask.value.size
@@ -202,7 +215,7 @@ async def run_shared_norm_probe(
         1 <= max_material_bytes_per_party <= 8 * 1024 * 1024
     ):
         raise SharedMPCError("RMSNorm probe material budget must be positive and at most 8 MiB")
-    if truncation not in ("beaver", "fss", "hybrid"):
+    if truncation not in ("beaver", "fss", "hybrid", "hybrid_tree"):
         raise SharedMPCError("RMSNorm probe truncation method is unsupported")
     rows = rows.copy()
     shape = rows.shape
@@ -271,10 +284,14 @@ async def run_shared_norm_probe(
         material = issued[0]
         inputs = dealer.split(rows, "norm.input", scale=approximation.scale)
         preparation_seconds = perf_counter() - start
-        method = {"beaver": "exact", "fss": "fss", "hybrid": "fss_lowbits_exact_highbits"}[truncation]
+        method = {
+            "beaver": "exact", "fss": "fss", "hybrid": "fss_lowbits_exact_highbits",
+            "hybrid_tree": "fss_lowbits_tree_highbits",
+        }[truncation]
+        max_opening_elements = max(math.prod(dims) for dims in (shape, *carries.values()))
         parties = tuple(SharedComputeParty(
             PartyRuntime(session, i, burn_ledger=PreprocessingBurnLedger(capacity=entries)),
-            peers[i], inventories[i], max_opening_elements=math.prod(shape), truncation=method,
+            peers[i], inventories[i], max_opening_elements=max_opening_elements, truncation=method,
         ) for i in (0, 1))
         start = perf_counter()
         async with asyncio.TaskGroup() as tasks:
