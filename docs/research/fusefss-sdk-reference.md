@@ -348,6 +348,8 @@ charges under the existing aggregate ceiling. The checked SDK contract binds the
 choice; numeric Program/source-body identities and default single delivery remain
 unchanged. Batching does not merge one-use records or online peer exchanges.
 
+#### Online scheduling
+
 The separate `online_schedule="wavefront-v1"` option executes public dependency
 groups of the original consuming primitives. At most 256 ready primitives,
 2 MiB of decoded party material and a 1 MiB framed opening fit one group; the
@@ -385,6 +387,19 @@ prove lowest-original-index ties, including odd tails, without privately compari
 index payloads again. The general arbitrary-index selector remains separate.
 This selector and compact templates have a distinct Program/schedule identity;
 the original Q12 numeric source contract remains unchanged.
+
+`online_schedule="tensor-rms-v1"` requires the checked-energy dense RoPE
+profile, decoder capacity and `batch-v1` delivery. It changes the protected
+RMSNorm index within the same bounded tensor scheduler. For positive energy
+plus one `S`, let `b_e = [S < 2^e]` for `e = 1..49` and
+`c_e = floor(128 S / 2^e)` in the 50-bit ring. The exponent is
+`49 - sum(b_e)`. The scaled mantissa is
+`c_49 + sum(b_e * (c_(e-1) - c_e))`: the terms above the chosen exponent
+cancel, including wrapped candidates. Subtract 128 and pack as before.
+All 49 products are independent, and exponent recovery uses local subtraction.
+The schedule has its own program and contract digests. Row screening, the
+reciprocal-square-root table, both Q12 floors and final validity masking are
+shared with `tensor-v1`. See the [WAN comparison](../plans/client-light-wan.md#parallel-rmsnorm).
 
 Validated public lookup chunks now share immutable, independently leased native
 backing across dealer issuance and holder import. Only original public values

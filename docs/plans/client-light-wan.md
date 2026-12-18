@@ -203,12 +203,48 @@ bridge, RPC and mailbox waits. Both holders send concurrently.
 At two selections, exchange callbacks explain 15.40 s of the 15.67 s holder
 increase. RMSNorm accounts for 75.4% of sends, not necessarily that share of
 time. The [normalization index](../../crates/pllm-garble/src/fusefss_backend/composition/norm.rs)
-updates exponent and mantissa through 49 dependent selects each. Next test:
-derive private bin indicators from adjacent threshold comparisons, batch
-independent products and sum the selected candidates. Compare against the
-serial index at power-of-two boundaries and on invalid rows, then repeat this
-WAN control. Preserve both Q12 floors, validity masking and one-use material;
-measure extra live memory and dealer traffic before trying trained widths.
+updates exponent and mantissa through 49 dependent selects each.
+
+### Parallel RMSNorm
+
+Add `--compare-rms` to the feedback command above. It runs the four
+`tensor-v1` controls, then repeats them with `tensor-rms-v1` on the same
+generated source. The [parallel index](../research/fusefss-sdk-reference.md#online-scheduling)
+uses local subtraction for the exponent and 49 independent protected products
+for the mantissa. Both schedules use the same checked energy tree, Q12 floors
+and validity mask. Native tests cover exponent boundaries, mantissa carries,
+wrapped candidates and invalid rows.
+
+All eight requests matched the same model fingerprint, expected output and
+both holders' quoted sends. Each cell links to one cold observation under the
+same 100/40 Mbps per-party limits. The controls were rerun in this comparison.
+
+| Selections | RTT | `tensor-v1` s | `tensor-rms-v1` s | Response reduction | Sends per holder (RMSNorm only) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1 | 5 ms | [4.393](../evidence/fusefss-sdk/rms/feedback-1-rtt5.json) | [2.820](../evidence/fusefss-sdk/rms/parallel-feedback-1-rtt5.json) | 35.8% | 253 → 109 (204 → 60) |
+| 1 | 30 ms | [13.049](../evidence/fusefss-sdk/rms/feedback-1-rtt30.json) | [7.627](../evidence/fusefss-sdk/rms/parallel-feedback-1-rtt30.json) | 41.5% | 253 → 109 (204 → 60) |
+| 2 | 5 ms | [10.202](../evidence/fusefss-sdk/rms/feedback-2-rtt5.json) | [6.970](../evidence/fusefss-sdk/rms/parallel-feedback-2-rtt5.json) | 31.7% | 549 → 261 (414 → 126) |
+| 2 | 30 ms | [30.207](../evidence/fusefss-sdk/rms/feedback-2-rtt30.json) | [18.724](../evidence/fusefss-sdk/rms/parallel-feedback-2-rtt30.json) | 38.0% | 549 → 261 (414 → 126) |
+
+At two selections and 30 ms RTT:
+
+- **Where time fell:** exchange callbacks dropped from 19.691 to 9.333 s,
+  accounting for 10.36 s of the 11.48 s response reduction. Holder execution
+  fell from 20.951 to 10.396 s and dealer preparation from 7.640 to 6.748 s.
+- **Traffic:** all request streams fell from 14,268,636 to 12,685,000 bytes.
+  Dealer–holder traffic fell from 11,855,544 to 11,116,950 bytes, still 88%
+  of the new total. Client bodies stayed at 1,860 bytes online; complete
+  client streams rose from 84,580 to 84,590 bytes, still over budget.
+- **Memory:** the SDK priced the same 2,622,480 live array bytes per party.
+  Combined reservation rose by 348 bytes to 16,467,438. Sampled aggregate
+  peak RSS rose from 440.89 to 445.17 MB (providers: 316.26 to 318.13 MB).
+  The client process spans arms; one sample per case cannot isolate the
+  schedule's RSS effect. No guard tripped or sampled swap growth occurred.
+
+Use the parallel schedule for the next checked-energy experiment. First
+compare the two SDK resource quotes at larger widths: tensor batching may
+split the wider frontier. Check admission, dealer bytes and sends before
+interpreting these width-two savings as a scaling result.
 
 ### Baseline decision: still open
 

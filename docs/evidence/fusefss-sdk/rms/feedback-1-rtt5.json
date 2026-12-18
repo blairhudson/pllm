@@ -1,0 +1,2436 @@
+{
+  "schema_version": "pllm.loopback_benchmark.v1",
+  "scope": "single-host-loopback-diagnostic",
+  "configuration": {
+    "model_id": "source",
+    "tiny": false,
+    "max_output_tokens": 1,
+    "warmups": 0,
+    "repetitions": 1,
+    "roles": [
+      "client",
+      "dealer",
+      "worker_a",
+      "worker_b"
+    ],
+    "inventory_policy": "none",
+    "bundle_compression": "none",
+    "prefill_cache_mib": 0,
+    "prefill_cache_mode": "exact",
+    "prefill_cache_bound_tokens": null,
+    "warmup_prompt_digest": "6f536610e78db891356d512c57f3648626fd70c63f89088d7dce33dd56bfd538",
+    "prompt_digest": "6f536610e78db891356d512c57f3648626fd70c63f89088d7dce33dd56bfd538",
+    "prompt_sequence_digest": null,
+    "source_lock_digest": "31c120795ae1cee16c907d821a623d7bb154c3399b12c896c4b1721bbebb09d2",
+    "sampling": {
+      "requested_temperature": 0.0,
+      "effective_temperature": 0.0,
+      "mode": "greedy",
+      "top_p": null
+    },
+    "capture_output_digest": true,
+    "runtime_kind": "fss",
+    "output_delivery": "buffered_final_ids",
+    "preparation_roles": [
+      "dealer"
+    ],
+    "provider_backend": "native",
+    "link_conditions_digest": "44e6ce5af7c78ffb850c40dbd7500273fe07d83791415e885d3797b4a44eaecf",
+    "wan_emulation": true,
+    "wan_emulation_digest": "a176039fdafccebecdf05b665d08b3b63fc0600df91aa6c155354c2474f74cdb"
+  },
+  "checks": {
+    "passed": true,
+    "all_runs_completed": true,
+    "sampling_matches_request": true,
+    "authoritative_token_usage": true,
+    "model_fingerprint_present": true,
+    "no_plaintext_prompt_bytes_sent": true,
+    "no_plaintext_token_ids_sent": true,
+    "no_online_preparation_requests": true,
+    "fixed_count_final_ids_delivery": true,
+    "three_role_bodies_tracked": true,
+    "memory_guard_passed": true
+  },
+  "privacy_admission": {
+    "independent_operators_verified": false,
+    "reason": "loopback workers share one operator and host"
+  },
+  "summary": {
+    "completed_runs": 1,
+    "median_full_seconds": 4.393192209,
+    "median_online_seconds": null,
+    "median_ttft_seconds": null,
+    "median_tokens_per_second": null,
+    "median_online_all_link_serialized_body_bytes": 631258,
+    "median_covered_all_link_serialized_body_bytes": 3640342,
+    "total_run_online_all_link_serialized_body_bytes": 631258,
+    "total_run_covered_all_link_serialized_body_bytes": 3640342,
+    "total_run_full_seconds": 4.393192209,
+    "total_output_tokens": 1,
+    "total_accounted_benchmark_body_bytes": 3640342,
+    "accounted_setup_through_first_response_body_bytes": 3640342,
+    "body_counter_coverage": "fss_client_controls_dealer_packets_acks_direct_peer_v1",
+    "median_final_disclosure_seconds": 3.649553375,
+    "median_fss_dealer_preparation_seconds": 0.985243083,
+    "median_fss_delivery_callback_seconds": 0.901514416,
+    "median_fss_seal_callback_seconds": 0.010988958,
+    "median_fss_preparation_outside_callbacks_seconds": 0.072739709,
+    "median_fss_max_holder_native_run_seconds": 2.423986417,
+    "generated_output_tokens": 1,
+    "online_mb_per_output_token": 0.631258,
+    "covered_mb_per_output_token": 3.640342,
+    "setup_inclusive_mb_per_output_token": 3.640342,
+    "cold_first_response_mb_per_output_token": 3.640342,
+    "decode_online_mb_per_output_token": null
+  },
+  "warmup_runs": [],
+  "runs": [
+    {
+      "cold": true,
+      "context_tokens": 1,
+      "durations": {
+        "full_seconds": 4.393192209,
+        "generation_seconds": null,
+        "online_seconds": null,
+        "preparation_seconds": null,
+        "tokens_per_second": null,
+        "transition_seconds": null,
+        "ttft_seconds": null,
+        "final_disclosure_seconds": 3.649553375
+      },
+      "failure": null,
+      "inventory": {
+        "burned": 0,
+        "consumed": 0,
+        "generated": 0,
+        "required": 0,
+        "reused": 0
+      },
+      "max_output_tokens": 1,
+      "measurement": {
+        "decode_tps_supported": false,
+        "decode_tps_unavailable_reason": "final_only_private_token_disclosure",
+        "output_delivery": "buffered_final_ids",
+        "ttft_scope": "sdk_call_to_final_disclosure_including_preprocessing"
+      },
+      "model_fingerprint": "06b7587909bdc20cfc4ab92b2476788ebef3f7636edf5a996f50aa8179433a1b",
+      "model_id": "source",
+      "network": {
+        "decode_online_body_bytes": null,
+        "decode_output_tokens": null,
+        "decode_scope": "unmeasured"
+      },
+      "privacy": {
+        "bundle_cache_corruptions": 0,
+        "bundle_cache_hits": 0,
+        "bundle_cache_misses": 0,
+        "bundle_network_bytes": 0,
+        "correction_ack_accounted_push_bytes": 0,
+        "correction_ack_bytes": 0,
+        "correction_push_bytes": 0,
+        "correction_push_ns": 0,
+        "correlation_count": 0,
+        "decode_cache_branch_hits": 0,
+        "decode_cache_fully_warm_responses": 0,
+        "decode_cache_misses": 0,
+        "decode_cache_root_hits": 0,
+        "decode_cache_skipped_decode_steps": 0,
+        "decode_cache_skipped_prefill_tokens": 0,
+        "decode_cache_skipped_remote_rows": 0,
+        "decode_epoch_pause_ns": 0,
+        "decode_epoch_pauses": 0,
+        "decode_epochs_started": 0,
+        "direct_fhe_download_bytes": 0,
+        "direct_fhe_steps": 0,
+        "direct_fhe_upload_bytes": 0,
+        "encrypted_correlation_download_bytes": 0,
+        "encrypted_correlation_upload_bytes": 0,
+        "fss_storage.worker_a.read_bytes": 1032372,
+        "fss_storage.worker_a.write_bytes": 1032372,
+        "fss_storage.worker_b.read_bytes": 1032372,
+        "fss_storage.worker_b.write_bytes": 1032372,
+        "generation_attribution_supported_responses": 0,
+        "generation_completed_responses": 1,
+        "generation_decode_output_tokens": 0,
+        "generation_executed_decode_steps": 0,
+        "generation_output_tokens": 1,
+        "generation_remote_decode_steps": 0,
+        "generation_remote_prefill_tokens": 1,
+        "generation_remote_terminal_prefill_rows": 0,
+        "generation_requested_decode_steps": 0,
+        "generation_requested_output_tokens": 1,
+        "generation_requested_prefill_tokens": 1,
+        "inference_control_download_bytes": 2905,
+        "inference_control_upload_bytes": 65871,
+        "inference_download_bytes": 1540,
+        "inference_upload_bytes": 304,
+        "inflight_active_producers": 0,
+        "inflight_bound_rejections": 0,
+        "inflight_cache_bypasses": 0,
+        "inflight_cancellations": 0,
+        "inflight_cancelled_producers": 0,
+        "inflight_copy_bytes": 0,
+        "inflight_failures": 0,
+        "inflight_joins": 0,
+        "inflight_nodes": 0,
+        "inflight_peak_reserved_bytes": 0,
+        "inflight_pending_nodes": 0,
+        "inflight_prefill_tokens_reused": 0,
+        "inflight_producer_registrations": 0,
+        "inflight_publications": 0,
+        "inflight_requests": 0,
+        "inflight_reserved_bytes": 0,
+        "inflight_retired": 0,
+        "kv_continuation_batched_hits": 0,
+        "kv_continuation_hits": 0,
+        "kv_continuation_legacy_sequential_hits": 0,
+        "kv_continuation_misses": 0,
+        "masked_online_download_bytes": 0,
+        "masked_online_upload_bytes": 0,
+        "nonlinear_chunks": 0,
+        "nonlinear_client_issuance_cpu_ns": 0,
+        "nonlinear_client_issuance_ns": 0,
+        "nonlinear_elements": 0,
+        "nonlinear_party_key_bytes": 0,
+        "nonlinear_peer_frame_bytes": 0,
+        "peer_link.dealer.worker_a.online_bytes": 0,
+        "peer_link.dealer.worker_a.setup_bytes": 1469657,
+        "peer_link.dealer.worker_b.online_bytes": 0,
+        "peer_link.dealer.worker_b.setup_bytes": 1469657,
+        "peer_link.worker_a.dealer.online_bytes": 0,
+        "peer_link.worker_a.dealer.setup_bytes": 497,
+        "peer_link.worker_a.worker_b.online_bytes": 314707,
+        "peer_link.worker_a.worker_b.setup_bytes": 0,
+        "peer_link.worker_b.dealer.online_bytes": 0,
+        "peer_link.worker_b.dealer.setup_bytes": 497,
+        "peer_link.worker_b.worker_a.online_bytes": 314707,
+        "peer_link.worker_b.worker_a.setup_bytes": 0,
+        "plaintext_prompt_bytes_sent": 0,
+        "plaintext_token_ids_sent": 0,
+        "prefill_cache_hits": 0,
+        "prefill_cache_misses": 0,
+        "prefill_prefix_tokens_reused": 0,
+        "preparation_attempts": 0,
+        "preparation_attributed_body_bytes": 0,
+        "preparation_control_download_bytes": 0,
+        "preparation_control_upload_bytes": 0,
+        "preparation_decode_material_body_bytes": 0,
+        "preparation_decode_rows_issued": 0,
+        "preparation_download_bytes": 0,
+        "preparation_failures": 0,
+        "preparation_padding_rows_issued": 0,
+        "preparation_prefill_material_body_bytes": 0,
+        "preparation_prefill_rows_issued": 0,
+        "preparation_requests_during_online": 0,
+        "preparation_rows": 0,
+        "preparation_server_ns": 0,
+        "preparation_upload_bytes": 0,
+        "prepared_stage_rows_burned": 0,
+        "prepared_stage_rows_claimed": 0,
+        "prepared_stage_rows_discarded": 0,
+        "prepared_stage_rows_issued": 0,
+        "prepared_stage_rows_reserved": 0,
+        "private_boundary_body_coverage_failures": 0,
+        "private_boundary_head_calls": 0,
+        "private_boundary_head_download_bytes": 0,
+        "private_boundary_head_upload_bytes": 0,
+        "private_boundary_lookup_download_bytes": 0,
+        "private_boundary_lookup_rows": 0,
+        "private_boundary_lookup_upload_bytes": 0,
+        "public_context_bytes": 0,
+        "public_prefix_artifact_local_bytes": 0,
+        "role_link.dealer.online_download_bytes": 0,
+        "role_link.dealer.online_upload_bytes": 0,
+        "role_link.dealer.setup_download_bytes": 1193,
+        "role_link.dealer.setup_upload_bytes": 21957,
+        "role_link.dealer.teardown_download_bytes": 0,
+        "role_link.dealer.teardown_upload_bytes": 0,
+        "role_link.worker_a.online_download_bytes": 770,
+        "role_link.worker_a.online_upload_bytes": 152,
+        "role_link.worker_a.setup_download_bytes": 856,
+        "role_link.worker_a.setup_upload_bytes": 21957,
+        "role_link.worker_a.teardown_download_bytes": 0,
+        "role_link.worker_a.teardown_upload_bytes": 0,
+        "role_link.worker_b.online_download_bytes": 770,
+        "role_link.worker_b.online_upload_bytes": 152,
+        "role_link.worker_b.setup_download_bytes": 856,
+        "role_link.worker_b.setup_upload_bytes": 21957,
+        "role_link.worker_b.teardown_download_bytes": 0,
+        "role_link.worker_b.teardown_upload_bytes": 0,
+        "session_authorization_download_bytes": 0,
+        "session_authorization_upload_bytes": 0,
+        "token_lookup_cache_hits": 0,
+        "token_lookup_cache_misses": 0,
+        "tokenizer_artifact_local_bytes": 0
+      },
+      "processes": {
+        "client": {
+          "cpu_seconds": 0.554252,
+          "rss_peak_bytes": null
+        },
+        "dealer": {
+          "cpu_seconds": 0.234265,
+          "phase_timing": {
+            "delivery_callback_ns": 901514416,
+            "exchange_callback_ns": 0,
+            "online_calls": 0,
+            "online_ns": 0,
+            "peer_sends": 0,
+            "preparation_calls": 1,
+            "preparation_ns": 985243083,
+            "seal_callback_ns": 10988958
+          },
+          "rss_peak_bytes": 105512960
+        },
+        "worker_a": {
+          "cpu_seconds": 1.034123,
+          "phase_timing": {
+            "delivery_callback_ns": 0,
+            "exchange_callback_ns": 2070319996,
+            "online_calls": 1,
+            "online_ns": 2423986417,
+            "peer_sends": 253,
+            "preparation_calls": 0,
+            "preparation_ns": 0,
+            "seal_callback_ns": 0
+          },
+          "rss_peak_bytes": 103383040
+        },
+        "worker_b": {
+          "cpu_seconds": 1.034444,
+          "phase_timing": {
+            "delivery_callback_ns": 0,
+            "exchange_callback_ns": 2061387165,
+            "online_calls": 1,
+            "online_ns": 2415133084,
+            "peer_sends": 253,
+            "preparation_calls": 0,
+            "preparation_ns": 0,
+            "seal_callback_ns": 0
+          },
+          "rss_peak_bytes": 103333888
+        }
+      },
+      "run_id": "bench-f12ef11bf361a7415fb19094eef13a4d",
+      "schema_version": 3,
+      "status": "completed",
+      "timestamps": {
+        "finished_at_ns": 1797573467240425000,
+        "first_token_at_ns": 1797573467237866000,
+        "last_token_at_ns": 1797573467237866000,
+        "online_started_at_ns": 1797573463588301000,
+        "preparation_finished_at_ns": null,
+        "preparation_started_at_ns": null,
+        "started_at_ns": 1797573462847234000
+      },
+      "tokens": {
+        "authoritative": true,
+        "input_tokens": 1,
+        "output_tokens": 1,
+        "total_tokens": 2
+      },
+      "warm": false,
+      "sampling": {
+        "requested_temperature": 0.0,
+        "effective_temperature": 0.0,
+        "mode": "greedy",
+        "top_p": null
+      },
+      "generation": {
+        "response_status": "incomplete",
+        "incomplete_details": {
+          "reason": "max_output_tokens"
+        },
+        "output_text_digest": "a46d12cf0f0a1c3886977a47f95c83d312fa0146489b1f71b5f77b1aefa6797b"
+      },
+      "phase_timing": {
+        "preparation_seconds": 0.985243083,
+        "delivery_callback_seconds": 0.901514416,
+        "seal_callback_seconds": 0.010988958,
+        "preparation_outside_callbacks_seconds": 0.072739709,
+        "online_seconds_by_holder": {
+          "worker_a": 2.423986417,
+          "worker_b": 2.415133084
+        },
+        "peer_sends_by_holder": {
+          "worker_a": 253,
+          "worker_b": 253
+        },
+        "exchange_callback_seconds_by_holder": {
+          "worker_a": 2.070319996,
+          "worker_b": 2.061387165
+        },
+        "exchange_scope": "acknowledged_sends_and_serial_callback_wall_including_bridge_rpc_and_mailbox",
+        "online_seconds": 2.423986417,
+        "preparation_scope": "dealer_native_run_wall_including_serial_delivery_and_seal_callbacks",
+        "outside_callbacks_scope": "native_planning_issuance_encoding_and_bridge_not_pure_compute",
+        "online_scope": "maximum_holder_native_run_wall_not_client_online_interval",
+        "excludes": [
+          "source_import",
+          "native_role_bind",
+          "client_input_output_transport",
+          "retirement"
+        ],
+        "includes_failed_calls": true
+      }
+    }
+  ],
+  "process_cpu_accounting": {
+    "schema": "pllm.topology_process_cpu.v1",
+    "scope": "dashboard/client CPU from benchmark startup and role CPU from process birth; through the first cold measured response",
+    "startup_cpu_seconds_by_role": {
+      "client": 0.229111,
+      "dealer": 0.24104762400000002,
+      "worker_a": 0.250640412,
+      "worker_b": 0.24557296
+    },
+    "aggregate_startup_cpu_seconds": 0.966371996,
+    "cold_first_response_cpu_seconds_by_role": {
+      "client": 0.942494,
+      "dealer": 0.478568928,
+      "worker_a": 1.28782588,
+      "worker_b": 1.282901184
+    },
+    "aggregate_cold_first_response_cpu_seconds": 3.991789992,
+    "full_response_compute_cap_checked": false,
+    "unmeasured": [
+      "source resolution before dashboard startup, if any",
+      "accelerator compute, energy, and CPU after the first response",
+      "HTTP/TLS payload and control bytes outside the serialized-body ledger"
+    ]
+  },
+  "topology_accounting": {
+    "startup": {
+      "schema": "pllm.fss.topology_body_accounting.v1",
+      "body_counter_coverage": "fss_client_controls_dealer_packets_acks_direct_peer_v1",
+      "tracked_body_counter_set_present": true,
+      "roles": [
+        "client",
+        "worker_a",
+        "worker_b",
+        "dealer"
+      ],
+      "preparation_roles": [
+        "dealer"
+      ],
+      "preparation_inventory": false,
+      "body_bytes_by_edge": [
+        {
+          "source": "client",
+          "destination": "worker_a",
+          "phase": "setup",
+          "serialized_body_bytes": 0
+        },
+        {
+          "source": "client",
+          "destination": "worker_a",
+          "phase": "online",
+          "serialized_body_bytes": 0
+        },
+        {
+          "source": "client",
+          "destination": "worker_a",
+          "phase": "teardown",
+          "serialized_body_bytes": 0
+        },
+        {
+          "source": "worker_a",
+          "destination": "client",
+          "phase": "setup",
+          "serialized_body_bytes": 0
+        },
+        {
+          "source": "worker_a",
+          "destination": "client",
+          "phase": "online",
+          "serialized_body_bytes": 0
+        },
+        {
+          "source": "worker_a",
+          "destination": "client",
+          "phase": "teardown",
+          "serialized_body_bytes": 0
+        },
+        {
+          "source": "client",
+          "destination": "worker_b",
+          "phase": "setup",
+          "serialized_body_bytes": 0
+        },
+        {
+          "source": "client",
+          "destination": "worker_b",
+          "phase": "online",
+          "serialized_body_bytes": 0
+        },
+        {
+          "source": "client",
+          "destination": "worker_b",
+          "phase": "teardown",
+          "serialized_body_bytes": 0
+        },
+        {
+          "source": "worker_b",
+          "destination": "client",
+          "phase": "setup",
+          "serialized_body_bytes": 0
+        },
+        {
+          "source": "worker_b",
+          "destination": "client",
+          "phase": "online",
+          "serialized_body_bytes": 0
+        },
+        {
+          "source": "worker_b",
+          "destination": "client",
+          "phase": "teardown",
+          "serialized_body_bytes": 0
+        },
+        {
+          "source": "client",
+          "destination": "dealer",
+          "phase": "setup",
+          "serialized_body_bytes": 0
+        },
+        {
+          "source": "client",
+          "destination": "dealer",
+          "phase": "online",
+          "serialized_body_bytes": 0
+        },
+        {
+          "source": "client",
+          "destination": "dealer",
+          "phase": "teardown",
+          "serialized_body_bytes": 0
+        },
+        {
+          "source": "dealer",
+          "destination": "client",
+          "phase": "setup",
+          "serialized_body_bytes": 0
+        },
+        {
+          "source": "dealer",
+          "destination": "client",
+          "phase": "online",
+          "serialized_body_bytes": 0
+        },
+        {
+          "source": "dealer",
+          "destination": "client",
+          "phase": "teardown",
+          "serialized_body_bytes": 0
+        },
+        {
+          "source": "worker_a",
+          "destination": "worker_b",
+          "phase": "setup",
+          "serialized_body_bytes": 0
+        },
+        {
+          "source": "worker_a",
+          "destination": "worker_b",
+          "phase": "online",
+          "serialized_body_bytes": 0
+        },
+        {
+          "source": "worker_a",
+          "destination": "dealer",
+          "phase": "setup",
+          "serialized_body_bytes": 0
+        },
+        {
+          "source": "worker_a",
+          "destination": "dealer",
+          "phase": "online",
+          "serialized_body_bytes": 0
+        },
+        {
+          "source": "worker_b",
+          "destination": "worker_a",
+          "phase": "setup",
+          "serialized_body_bytes": 0
+        },
+        {
+          "source": "worker_b",
+          "destination": "worker_a",
+          "phase": "online",
+          "serialized_body_bytes": 0
+        },
+        {
+          "source": "worker_b",
+          "destination": "dealer",
+          "phase": "setup",
+          "serialized_body_bytes": 0
+        },
+        {
+          "source": "worker_b",
+          "destination": "dealer",
+          "phase": "online",
+          "serialized_body_bytes": 0
+        },
+        {
+          "source": "dealer",
+          "destination": "worker_a",
+          "phase": "setup",
+          "serialized_body_bytes": 0
+        },
+        {
+          "source": "dealer",
+          "destination": "worker_a",
+          "phase": "online",
+          "serialized_body_bytes": 0
+        },
+        {
+          "source": "dealer",
+          "destination": "worker_b",
+          "phase": "setup",
+          "serialized_body_bytes": 0
+        },
+        {
+          "source": "dealer",
+          "destination": "worker_b",
+          "phase": "online",
+          "serialized_body_bytes": 0
+        }
+      ],
+      "body_bytes_by_phase": {
+        "setup": 0,
+        "online": 0,
+        "teardown": 0
+      },
+      "all_link_serialized_body_bytes": 0,
+      "client_serialized_body_bytes": 0,
+      "online_all_link_serialized_body_bytes": 0,
+      "online_client_serialized_body_bytes": 0,
+      "run_window_cpu_seconds_by_role": null,
+      "aggregate_run_window_cpu_seconds": null,
+      "total_wire_bytes": null,
+      "full_response_compute_cap_checked": false,
+      "total_body_bytes": 0,
+      "decode_online_body_bytes": null,
+      "decode_output_tokens": null,
+      "storage_bytes": {
+        "fss_storage.worker_a.read_bytes": 0,
+        "fss_storage.worker_a.write_bytes": 0,
+        "fss_storage.worker_b.read_bytes": 0,
+        "fss_storage.worker_b.write_bytes": 0
+      },
+      "phase_timing": {
+        "preparation_seconds": null,
+        "delivery_callback_seconds": null,
+        "seal_callback_seconds": null,
+        "preparation_outside_callbacks_seconds": null,
+        "online_seconds_by_holder": {
+          "worker_a": null,
+          "worker_b": null
+        },
+        "peer_sends_by_holder": {
+          "worker_a": null,
+          "worker_b": null
+        },
+        "exchange_callback_seconds_by_holder": {
+          "worker_a": null,
+          "worker_b": null
+        },
+        "exchange_scope": "acknowledged_sends_and_serial_callback_wall_including_bridge_rpc_and_mailbox",
+        "online_seconds": null,
+        "preparation_scope": "dealer_native_run_wall_including_serial_delivery_and_seal_callbacks",
+        "outside_callbacks_scope": "native_planning_issuance_encoding_and_bridge_not_pure_compute",
+        "online_scope": "maximum_holder_native_run_wall_not_client_online_interval",
+        "excludes": [
+          "source_import",
+          "native_role_bind",
+          "client_input_output_transport",
+          "retirement"
+        ],
+        "includes_failed_calls": true
+      },
+      "excluded_costs": [
+        "HTTP/TLS framing",
+        "uninstrumented retries",
+        "source checkpoint delivery"
+      ],
+      "storage_in_network_totals": false,
+      "streaming_ttft_supported": false
+    },
+    "warmups": [],
+    "runs": [
+      {
+        "schema": "pllm.fss.topology_body_accounting.v1",
+        "body_counter_coverage": "fss_client_controls_dealer_packets_acks_direct_peer_v1",
+        "tracked_body_counter_set_present": true,
+        "roles": [
+          "client",
+          "worker_a",
+          "worker_b",
+          "dealer"
+        ],
+        "preparation_roles": [
+          "dealer"
+        ],
+        "preparation_inventory": false,
+        "body_bytes_by_edge": [
+          {
+            "source": "client",
+            "destination": "worker_a",
+            "phase": "setup",
+            "serialized_body_bytes": 21957
+          },
+          {
+            "source": "client",
+            "destination": "worker_a",
+            "phase": "online",
+            "serialized_body_bytes": 152
+          },
+          {
+            "source": "client",
+            "destination": "worker_a",
+            "phase": "teardown",
+            "serialized_body_bytes": 0
+          },
+          {
+            "source": "worker_a",
+            "destination": "client",
+            "phase": "setup",
+            "serialized_body_bytes": 856
+          },
+          {
+            "source": "worker_a",
+            "destination": "client",
+            "phase": "online",
+            "serialized_body_bytes": 770
+          },
+          {
+            "source": "worker_a",
+            "destination": "client",
+            "phase": "teardown",
+            "serialized_body_bytes": 0
+          },
+          {
+            "source": "client",
+            "destination": "worker_b",
+            "phase": "setup",
+            "serialized_body_bytes": 21957
+          },
+          {
+            "source": "client",
+            "destination": "worker_b",
+            "phase": "online",
+            "serialized_body_bytes": 152
+          },
+          {
+            "source": "client",
+            "destination": "worker_b",
+            "phase": "teardown",
+            "serialized_body_bytes": 0
+          },
+          {
+            "source": "worker_b",
+            "destination": "client",
+            "phase": "setup",
+            "serialized_body_bytes": 856
+          },
+          {
+            "source": "worker_b",
+            "destination": "client",
+            "phase": "online",
+            "serialized_body_bytes": 770
+          },
+          {
+            "source": "worker_b",
+            "destination": "client",
+            "phase": "teardown",
+            "serialized_body_bytes": 0
+          },
+          {
+            "source": "client",
+            "destination": "dealer",
+            "phase": "setup",
+            "serialized_body_bytes": 21957
+          },
+          {
+            "source": "client",
+            "destination": "dealer",
+            "phase": "online",
+            "serialized_body_bytes": 0
+          },
+          {
+            "source": "client",
+            "destination": "dealer",
+            "phase": "teardown",
+            "serialized_body_bytes": 0
+          },
+          {
+            "source": "dealer",
+            "destination": "client",
+            "phase": "setup",
+            "serialized_body_bytes": 1193
+          },
+          {
+            "source": "dealer",
+            "destination": "client",
+            "phase": "online",
+            "serialized_body_bytes": 0
+          },
+          {
+            "source": "dealer",
+            "destination": "client",
+            "phase": "teardown",
+            "serialized_body_bytes": 0
+          },
+          {
+            "source": "worker_a",
+            "destination": "worker_b",
+            "phase": "setup",
+            "serialized_body_bytes": 0
+          },
+          {
+            "source": "worker_a",
+            "destination": "worker_b",
+            "phase": "online",
+            "serialized_body_bytes": 314707
+          },
+          {
+            "source": "worker_a",
+            "destination": "dealer",
+            "phase": "setup",
+            "serialized_body_bytes": 497
+          },
+          {
+            "source": "worker_a",
+            "destination": "dealer",
+            "phase": "online",
+            "serialized_body_bytes": 0
+          },
+          {
+            "source": "worker_b",
+            "destination": "worker_a",
+            "phase": "setup",
+            "serialized_body_bytes": 0
+          },
+          {
+            "source": "worker_b",
+            "destination": "worker_a",
+            "phase": "online",
+            "serialized_body_bytes": 314707
+          },
+          {
+            "source": "worker_b",
+            "destination": "dealer",
+            "phase": "setup",
+            "serialized_body_bytes": 497
+          },
+          {
+            "source": "worker_b",
+            "destination": "dealer",
+            "phase": "online",
+            "serialized_body_bytes": 0
+          },
+          {
+            "source": "dealer",
+            "destination": "worker_a",
+            "phase": "setup",
+            "serialized_body_bytes": 1469657
+          },
+          {
+            "source": "dealer",
+            "destination": "worker_a",
+            "phase": "online",
+            "serialized_body_bytes": 0
+          },
+          {
+            "source": "dealer",
+            "destination": "worker_b",
+            "phase": "setup",
+            "serialized_body_bytes": 1469657
+          },
+          {
+            "source": "dealer",
+            "destination": "worker_b",
+            "phase": "online",
+            "serialized_body_bytes": 0
+          }
+        ],
+        "body_bytes_by_phase": {
+          "setup": 3009084,
+          "online": 631258,
+          "teardown": 0
+        },
+        "all_link_serialized_body_bytes": 3640342,
+        "client_serialized_body_bytes": 70620,
+        "online_all_link_serialized_body_bytes": 631258,
+        "online_client_serialized_body_bytes": 1844,
+        "run_window_cpu_seconds_by_role": {
+          "client": 0.554252,
+          "worker_a": 1.034123,
+          "worker_b": 1.034444,
+          "dealer": 0.234265
+        },
+        "aggregate_run_window_cpu_seconds": 2.857084,
+        "total_wire_bytes": null,
+        "full_response_compute_cap_checked": false,
+        "total_body_bytes": 3640342,
+        "decode_online_body_bytes": null,
+        "decode_output_tokens": null,
+        "storage_bytes": {
+          "fss_storage.worker_a.read_bytes": 1032372,
+          "fss_storage.worker_a.write_bytes": 1032372,
+          "fss_storage.worker_b.read_bytes": 1032372,
+          "fss_storage.worker_b.write_bytes": 1032372
+        },
+        "phase_timing": {
+          "preparation_seconds": 0.985243083,
+          "delivery_callback_seconds": 0.901514416,
+          "seal_callback_seconds": 0.010988958,
+          "preparation_outside_callbacks_seconds": 0.072739709,
+          "online_seconds_by_holder": {
+            "worker_a": 2.423986417,
+            "worker_b": 2.415133084
+          },
+          "peer_sends_by_holder": {
+            "worker_a": 253,
+            "worker_b": 253
+          },
+          "exchange_callback_seconds_by_holder": {
+            "worker_a": 2.070319996,
+            "worker_b": 2.061387165
+          },
+          "exchange_scope": "acknowledged_sends_and_serial_callback_wall_including_bridge_rpc_and_mailbox",
+          "online_seconds": 2.423986417,
+          "preparation_scope": "dealer_native_run_wall_including_serial_delivery_and_seal_callbacks",
+          "outside_callbacks_scope": "native_planning_issuance_encoding_and_bridge_not_pure_compute",
+          "online_scope": "maximum_holder_native_run_wall_not_client_online_interval",
+          "excludes": [
+            "source_import",
+            "native_role_bind",
+            "client_input_output_transport",
+            "retirement"
+          ],
+          "includes_failed_calls": true
+        },
+        "excluded_costs": [
+          "HTTP/TLS framing",
+          "uninstrumented retries",
+          "source checkpoint delivery"
+        ],
+        "storage_in_network_totals": false,
+        "streaming_ttft_supported": false
+      }
+    ]
+  },
+  "limitations": [
+    "single host and loopback network",
+    "diagnostic record, not a canonical EvidenceReport",
+    "does not establish model quality, energy, price, adversarial security, or non-collusion",
+    "Final-only token disclosure buffers all output; TTFT measures final disclosure and emission/decode TPS is unsupported.",
+    "FuseFSS final-disclosure timing includes source admission and offline preprocessing inside the SDK call; the client online interval is unmeasured. Worker-local phase timings use their separately recorded scopes."
+  ],
+  "runtime_contract": {
+    "schema": "pllm.fss.benchmark_contract.v1",
+    "runtime_kind": "fss",
+    "client_runtime": "compiled_fss_v1",
+    "numeric": {
+      "numeric_profile": "fusefss.dense-rope-checked-energy-ring50-q12.v1",
+      "ring_bits": 50,
+      "fractional_bits": 12,
+      "external_encoding": "exact_ieee_nearest_even_q12",
+      "internal_rescale": "signed_floor",
+      "state": "private_complete_prefix"
+    },
+    "checkpoint_digest": "3bb824d12639fd380d0e915a77fb8568d90bd7ca492d7711e1d87d3f59897abb",
+    "source_lock_digest": "31c120795ae1cee16c907d821a623d7bb154c3399b12c896c4b1721bbebb09d2",
+    "tokenizer_digest": "3151e1793f70285fbc91209fcc68dc347744e1e0677cfec1465a14d25422ab8e",
+    "material_delivery": "batch-v1",
+    "snapshot_pins": {
+      "checkpoint": "3bb824d12639fd380d0e915a77fb8568d90bd7ca492d7711e1d87d3f59897abb",
+      "source_lock": "31c120795ae1cee16c907d821a623d7bb154c3399b12c896c4b1721bbebb09d2",
+      "tokenizer": "3151e1793f70285fbc91209fcc68dc347744e1e0677cfec1465a14d25422ab8e",
+      "config": "49bd1b26c2f38fada9381bff080165283eb70383f6d0fa19b315aa394c9cbc54"
+    },
+    "model_fingerprint": "06b7587909bdc20cfc4ab92b2476788ebef3f7636edf5a996f50aa8179433a1b",
+    "source_contract_bytes_sha256": "5ba7ae960b7e05755f9e257d01c8c743f2f831ae1e7a857c3392d275a1336371",
+    "native_runtime_contract_digest": "7afff7e7fd53a9eaf0a32302b68e24ee64619391197ae32e4a6c4cd8dd332a6e",
+    "native_program_digest": "1a5084b494fcb70fa603a699480d63a05a7037c729347a50a19b4c797441db68",
+    "model_config_digest": "0c22a5ce2a3b3b92d9fcf3910be954e6e627bcf3264811cd4a77f358d2c897b8",
+    "input_tokens_bound": 1,
+    "output_tokens_bound": 2,
+    "vocabulary": 3,
+    "width": 2,
+    "matrix_count": 9,
+    "source_float32_bytes": 208,
+    "execution_payload_estimate_bytes": null,
+    "program_resources": null,
+    "native_admission": {
+      "complete_live_accounting": null,
+      "domain_admission": null,
+      "geometry": "bounded",
+      "numeric": "not_performed",
+      "program_resources": null,
+      "range_obligations": null,
+      "rotary_f32_payloads": null,
+      "serving_qualified": false,
+      "source_minimum_owner_bytes": 2746,
+      "source_owner_reservation_bytes": null,
+      "source_pin": "caller_verified_required",
+      "tokenizer_pin": "caller_verified_required",
+      "transport_resources": null
+    },
+    "complete_program_admitted": true,
+    "admission_scope": "matching_three_role_native_manifests_and_completed_request",
+    "sharing": "two_holders_offline_dealer_public_weights",
+    "roles": [
+      "worker_a",
+      "worker_b",
+      "dealer"
+    ],
+    "preparation_roles": [
+      "dealer"
+    ],
+    "generation_policy": "fixed_length_greedy",
+    "eos_policy": "fixed_count",
+    "verification_window": null,
+    "output_delivery": "buffered_final_ids",
+    "decode_tps_supported": false,
+    "decode_tps_unavailable_reason": "final_only_private_token_disclosure",
+    "ttft_scope": "sdk_call_to_final_disclosure_including_preprocessing",
+    "decode_body_scope": "unmeasured",
+    "kv_reuse": false,
+    "preparation_inventory": false,
+    "source_checkpoint_delivery_measured": false,
+    "cross_numeric_rankings_supported": false,
+    "native_source_digest": "56344c99380f2004aa38026602e8ab0deade079304ed3ade041d0782d1f66c94",
+    "native_input_digest": "ddc5c2a94b4e45215bf63945e1cacf044df76772670a853e79bf7a2f3816b7ae",
+    "completed_program_geometry": {
+      "input_tokens": 1,
+      "output_tokens": 1
+    }
+  },
+  "communication_per_token": {
+    "schema": "pllm.communication_per_generated_token.v1",
+    "traffic_decomposition": {
+      "schema": "pllm.benchmark_traffic_decomposition.v1",
+      "source": "sdk_audit_phase_and_prepared_row_payload_counters_v1",
+      "scope": "measured directed all-link serialized application bodies; not TCP stream or physical wire",
+      "byte_unit": "decimal MB (1000000 bytes)",
+      "tcp_stream_bytes": null,
+      "physical_wire_bytes": null,
+      "body_counter_coverage": "fss_client_controls_dealer_packets_acks_direct_peer_v1",
+      "law": "total = known base + known output-dependent + unattributed; unused material is included, not added",
+      "rate_scope": "workload-specific output-dependent average, not constant next-token marginal cost",
+      "packed_boundary_convention": "only whole-cohort serialized payload bytes classified; shared phase-boundary bytes stay residual",
+      "lifecycle_scope": "startup charged once to first warmup or first measured request; repeats exclude startup",
+      "cache_state": {
+        "inventory_policy": "none",
+        "prefill_cache_mode": "exact",
+        "prefill_cache_bound_tokens": null
+      },
+      "unmeasured": [
+        "HTTP/TLS/transport framing and retries outside audit coverage",
+        "checkpoint distribution and pre-positioned artifacts outside measured links",
+        "exact unused output material bytes unless directly measured"
+      ],
+      "windows_aligned": true,
+      "startup": {
+        "schema": "pllm.benchmark_traffic_decomposition.v1",
+        "status": "Unattributed",
+        "total_all_link_body_bytes": 0,
+        "base_all_link_body_bytes": null,
+        "output_dependent_all_link_body_bytes": null,
+        "known_base_all_link_body_bytes": 0,
+        "known_output_dependent_all_link_body_bytes": 0,
+        "unattributed_all_link_body_bytes": 0,
+        "unused_output_material_body_bytes": null,
+        "conservation_checked": true,
+        "attribution_valid": false,
+        "headline_eligible": false,
+        "input_tokens": null,
+        "generated_output_tokens": null,
+        "output_allowance": 1,
+        "cold": null,
+        "base_all_link_mb_per_request": null,
+        "incremental_all_link_mb_per_generated_output": null,
+        "known_output_dependent_all_link_mb_per_generated_output": null,
+        "attribution": null
+      },
+      "cold_first_request": {
+        "schema": "pllm.benchmark_traffic_decomposition.v1",
+        "status": "Unattributed",
+        "total_all_link_body_bytes": 3640342,
+        "base_all_link_body_bytes": null,
+        "output_dependent_all_link_body_bytes": null,
+        "known_base_all_link_body_bytes": 0,
+        "known_output_dependent_all_link_body_bytes": 0,
+        "unattributed_all_link_body_bytes": 3640342,
+        "unused_output_material_body_bytes": null,
+        "conservation_checked": true,
+        "attribution_valid": false,
+        "headline_eligible": false,
+        "input_tokens": 1,
+        "generated_output_tokens": 1,
+        "output_allowance": 1,
+        "base_all_link_mb_per_request": null,
+        "incremental_all_link_mb_per_generated_output": null
+      },
+      "warmups": [],
+      "runs": [
+        {
+          "schema": "pllm.benchmark_traffic_decomposition.v1",
+          "status": "Unattributed",
+          "total_all_link_body_bytes": 3640342,
+          "base_all_link_body_bytes": null,
+          "output_dependent_all_link_body_bytes": null,
+          "known_base_all_link_body_bytes": 0,
+          "known_output_dependent_all_link_body_bytes": 0,
+          "unattributed_all_link_body_bytes": 3640342,
+          "unused_output_material_body_bytes": null,
+          "conservation_checked": true,
+          "attribution_valid": false,
+          "headline_eligible": false,
+          "input_tokens": 1,
+          "generated_output_tokens": 1,
+          "output_allowance": 1,
+          "cold": true,
+          "base_all_link_mb_per_request": null,
+          "incremental_all_link_mb_per_generated_output": null,
+          "known_output_dependent_all_link_mb_per_generated_output": null,
+          "attribution": {
+            "schema": "pllm.benchmark_traffic_decomposition.v1",
+            "status": "Unattributed",
+            "total_all_link_body_bytes": 3640342,
+            "base_all_link_body_bytes": null,
+            "output_dependent_all_link_body_bytes": null,
+            "known_base_all_link_body_bytes": 0,
+            "known_output_dependent_all_link_body_bytes": 0,
+            "unattributed_all_link_body_bytes": 3640342,
+            "unused_output_material_body_bytes": null,
+            "conservation_checked": true,
+            "attribution_valid": false,
+            "headline_eligible": false,
+            "source": "sdk_audit_phase_and_prepared_row_payload_counters_v1",
+            "components_body_bytes": {},
+            "audit_counters": {
+              "bundle_network_bytes": 0,
+              "correction_ack_accounted_push_bytes": 0,
+              "correction_ack_bytes": 0,
+              "correction_push_bytes": 0,
+              "decode_epochs_started": 0,
+              "generation_attribution_supported_responses": 0,
+              "generation_completed_responses": 1,
+              "generation_decode_output_tokens": 0,
+              "generation_executed_decode_steps": 0,
+              "generation_output_tokens": 1,
+              "generation_requested_output_tokens": 1,
+              "inference_control_download_bytes": 2905,
+              "inference_control_upload_bytes": 65871,
+              "inference_download_bytes": 1540,
+              "inference_upload_bytes": 304,
+              "inflight_joins": 0,
+              "inflight_producer_registrations": 0,
+              "preparation_attributed_body_bytes": 0,
+              "preparation_control_download_bytes": 0,
+              "preparation_control_upload_bytes": 0,
+              "preparation_decode_material_body_bytes": 0,
+              "preparation_decode_rows_issued": 0,
+              "preparation_download_bytes": 0,
+              "preparation_padding_rows_issued": 0,
+              "preparation_prefill_material_body_bytes": 0,
+              "preparation_prefill_rows_issued": 0,
+              "preparation_upload_bytes": 0,
+              "prepared_stage_rows_burned": 0,
+              "prepared_stage_rows_claimed": 0,
+              "prepared_stage_rows_discarded": 0,
+              "prepared_stage_rows_issued": 0,
+              "prepared_stage_rows_reserved": 0,
+              "public_prefix_artifact_local_bytes": 0,
+              "session_authorization_download_bytes": 0,
+              "session_authorization_upload_bytes": 0
+            },
+            "residual_scope": "mixed preparation envelopes, padding, shared packed phase-boundary bytes, correction acknowledgements, lifecycle controls and unclassified phases",
+            "unknown_reasons": [
+              "versioned phase/material counters not recorded"
+            ],
+            "prepared_rows": {
+              "prefill": 0,
+              "decode": 0,
+              "padding": 0
+            },
+            "inventory_rows": {
+              "issued": 0,
+              "reserved": 0,
+              "claimed": 0,
+              "burned": 0,
+              "discarded": 0
+            },
+            "reserved_equals_claimed_plus_burned": false,
+            "executed_decode_steps": 0,
+            "generated_output_tokens": 1,
+            "output_allowance": 1
+          }
+        }
+      ],
+      "repeat_requests": [],
+      "covered_lifecycle": {
+        "schema": "pllm.benchmark_traffic_decomposition.v1",
+        "status": "Unattributed",
+        "total_all_link_body_bytes": 3640342,
+        "base_all_link_body_bytes": null,
+        "output_dependent_all_link_body_bytes": null,
+        "known_base_all_link_body_bytes": 0,
+        "known_output_dependent_all_link_body_bytes": 0,
+        "unattributed_all_link_body_bytes": 3640342,
+        "unused_output_material_body_bytes": null,
+        "conservation_checked": true,
+        "attribution_valid": false,
+        "headline_eligible": false
+      },
+      "summary": {
+        "scope": "measured run windows only; cold startup and discarded warmups reported separately",
+        "measured_requests": 1,
+        "generated_output_tokens": 1,
+        "base_all_link_mb_per_request": null,
+        "incremental_all_link_mb_per_generated_output": null
+      }
+    },
+    "byte_unit": "decimal MB (1000000 bytes)",
+    "denominator": "authoritative generated output tokens, not input tokens or output cap",
+    "scope": "covered application bodies; no full wire or checkpoint download",
+    "body_counter_coverage": "fss_client_controls_dealer_packets_acks_direct_peer_v1",
+    "setup_scope": "startup and discarded warmups charged once to measured-run output tokens",
+    "decode_scope": "online bodies after first output through completion, divided by N-1",
+    "runs": [
+      {
+        "generated_output_tokens": 1,
+        "online_body_bytes": 631258,
+        "covered_body_bytes": 3640342,
+        "body_counter_coverage": "fss_client_controls_dealer_packets_acks_direct_peer_v1",
+        "online_mb_per_output_token": 0.631258,
+        "covered_mb_per_output_token": 3.640342,
+        "decode_output_tokens": null,
+        "decode_online_body_bytes": null,
+        "decode_online_mb_per_output_token": null
+      }
+    ],
+    "summary": {
+      "generated_output_tokens": 1,
+      "online_mb_per_output_token": 0.631258,
+      "covered_mb_per_output_token": 3.640342,
+      "setup_inclusive_mb_per_output_token": 3.640342,
+      "cold_first_response_mb_per_output_token": 3.640342,
+      "decode_online_mb_per_output_token": null
+    }
+  },
+  "traffic_decomposition": {
+    "schema": "pllm.benchmark_traffic_decomposition.v1",
+    "source": "sdk_audit_phase_and_prepared_row_payload_counters_v1",
+    "scope": "measured directed all-link serialized application bodies; not TCP stream or physical wire",
+    "byte_unit": "decimal MB (1000000 bytes)",
+    "tcp_stream_bytes": null,
+    "physical_wire_bytes": null,
+    "body_counter_coverage": "fss_client_controls_dealer_packets_acks_direct_peer_v1",
+    "law": "total = known base + known output-dependent + unattributed; unused material is included, not added",
+    "rate_scope": "workload-specific output-dependent average, not constant next-token marginal cost",
+    "packed_boundary_convention": "only whole-cohort serialized payload bytes classified; shared phase-boundary bytes stay residual",
+    "lifecycle_scope": "startup charged once to first warmup or first measured request; repeats exclude startup",
+    "cache_state": {
+      "inventory_policy": "none",
+      "prefill_cache_mode": "exact",
+      "prefill_cache_bound_tokens": null
+    },
+    "unmeasured": [
+      "HTTP/TLS/transport framing and retries outside audit coverage",
+      "checkpoint distribution and pre-positioned artifacts outside measured links",
+      "exact unused output material bytes unless directly measured"
+    ],
+    "windows_aligned": true,
+    "startup": {
+      "schema": "pllm.benchmark_traffic_decomposition.v1",
+      "status": "Unattributed",
+      "total_all_link_body_bytes": 0,
+      "base_all_link_body_bytes": null,
+      "output_dependent_all_link_body_bytes": null,
+      "known_base_all_link_body_bytes": 0,
+      "known_output_dependent_all_link_body_bytes": 0,
+      "unattributed_all_link_body_bytes": 0,
+      "unused_output_material_body_bytes": null,
+      "conservation_checked": true,
+      "attribution_valid": false,
+      "headline_eligible": false,
+      "input_tokens": null,
+      "generated_output_tokens": null,
+      "output_allowance": 1,
+      "cold": null,
+      "base_all_link_mb_per_request": null,
+      "incremental_all_link_mb_per_generated_output": null,
+      "known_output_dependent_all_link_mb_per_generated_output": null,
+      "attribution": null
+    },
+    "cold_first_request": {
+      "schema": "pllm.benchmark_traffic_decomposition.v1",
+      "status": "Unattributed",
+      "total_all_link_body_bytes": 3640342,
+      "base_all_link_body_bytes": null,
+      "output_dependent_all_link_body_bytes": null,
+      "known_base_all_link_body_bytes": 0,
+      "known_output_dependent_all_link_body_bytes": 0,
+      "unattributed_all_link_body_bytes": 3640342,
+      "unused_output_material_body_bytes": null,
+      "conservation_checked": true,
+      "attribution_valid": false,
+      "headline_eligible": false,
+      "input_tokens": 1,
+      "generated_output_tokens": 1,
+      "output_allowance": 1,
+      "base_all_link_mb_per_request": null,
+      "incremental_all_link_mb_per_generated_output": null
+    },
+    "warmups": [],
+    "runs": [
+      {
+        "schema": "pllm.benchmark_traffic_decomposition.v1",
+        "status": "Unattributed",
+        "total_all_link_body_bytes": 3640342,
+        "base_all_link_body_bytes": null,
+        "output_dependent_all_link_body_bytes": null,
+        "known_base_all_link_body_bytes": 0,
+        "known_output_dependent_all_link_body_bytes": 0,
+        "unattributed_all_link_body_bytes": 3640342,
+        "unused_output_material_body_bytes": null,
+        "conservation_checked": true,
+        "attribution_valid": false,
+        "headline_eligible": false,
+        "input_tokens": 1,
+        "generated_output_tokens": 1,
+        "output_allowance": 1,
+        "cold": true,
+        "base_all_link_mb_per_request": null,
+        "incremental_all_link_mb_per_generated_output": null,
+        "known_output_dependent_all_link_mb_per_generated_output": null,
+        "attribution": {
+          "schema": "pllm.benchmark_traffic_decomposition.v1",
+          "status": "Unattributed",
+          "total_all_link_body_bytes": 3640342,
+          "base_all_link_body_bytes": null,
+          "output_dependent_all_link_body_bytes": null,
+          "known_base_all_link_body_bytes": 0,
+          "known_output_dependent_all_link_body_bytes": 0,
+          "unattributed_all_link_body_bytes": 3640342,
+          "unused_output_material_body_bytes": null,
+          "conservation_checked": true,
+          "attribution_valid": false,
+          "headline_eligible": false,
+          "source": "sdk_audit_phase_and_prepared_row_payload_counters_v1",
+          "components_body_bytes": {},
+          "audit_counters": {
+            "bundle_network_bytes": 0,
+            "correction_ack_accounted_push_bytes": 0,
+            "correction_ack_bytes": 0,
+            "correction_push_bytes": 0,
+            "decode_epochs_started": 0,
+            "generation_attribution_supported_responses": 0,
+            "generation_completed_responses": 1,
+            "generation_decode_output_tokens": 0,
+            "generation_executed_decode_steps": 0,
+            "generation_output_tokens": 1,
+            "generation_requested_output_tokens": 1,
+            "inference_control_download_bytes": 2905,
+            "inference_control_upload_bytes": 65871,
+            "inference_download_bytes": 1540,
+            "inference_upload_bytes": 304,
+            "inflight_joins": 0,
+            "inflight_producer_registrations": 0,
+            "preparation_attributed_body_bytes": 0,
+            "preparation_control_download_bytes": 0,
+            "preparation_control_upload_bytes": 0,
+            "preparation_decode_material_body_bytes": 0,
+            "preparation_decode_rows_issued": 0,
+            "preparation_download_bytes": 0,
+            "preparation_padding_rows_issued": 0,
+            "preparation_prefill_material_body_bytes": 0,
+            "preparation_prefill_rows_issued": 0,
+            "preparation_upload_bytes": 0,
+            "prepared_stage_rows_burned": 0,
+            "prepared_stage_rows_claimed": 0,
+            "prepared_stage_rows_discarded": 0,
+            "prepared_stage_rows_issued": 0,
+            "prepared_stage_rows_reserved": 0,
+            "public_prefix_artifact_local_bytes": 0,
+            "session_authorization_download_bytes": 0,
+            "session_authorization_upload_bytes": 0
+          },
+          "residual_scope": "mixed preparation envelopes, padding, shared packed phase-boundary bytes, correction acknowledgements, lifecycle controls and unclassified phases",
+          "unknown_reasons": [
+            "versioned phase/material counters not recorded"
+          ],
+          "prepared_rows": {
+            "prefill": 0,
+            "decode": 0,
+            "padding": 0
+          },
+          "inventory_rows": {
+            "issued": 0,
+            "reserved": 0,
+            "claimed": 0,
+            "burned": 0,
+            "discarded": 0
+          },
+          "reserved_equals_claimed_plus_burned": false,
+          "executed_decode_steps": 0,
+          "generated_output_tokens": 1,
+          "output_allowance": 1
+        }
+      }
+    ],
+    "repeat_requests": [],
+    "covered_lifecycle": {
+      "schema": "pllm.benchmark_traffic_decomposition.v1",
+      "status": "Unattributed",
+      "total_all_link_body_bytes": 3640342,
+      "base_all_link_body_bytes": null,
+      "output_dependent_all_link_body_bytes": null,
+      "known_base_all_link_body_bytes": 0,
+      "known_output_dependent_all_link_body_bytes": 0,
+      "unattributed_all_link_body_bytes": 3640342,
+      "unused_output_material_body_bytes": null,
+      "conservation_checked": true,
+      "attribution_valid": false,
+      "headline_eligible": false
+    },
+    "summary": {
+      "scope": "measured run windows only; cold startup and discarded warmups reported separately",
+      "measured_requests": 1,
+      "generated_output_tokens": 1,
+      "base_all_link_mb_per_request": null,
+      "incremental_all_link_mb_per_generated_output": null
+    }
+  },
+  "wan_readiness": {
+    "schema": "pllm.wan_readiness.v1",
+    "conditions": {
+      "schema": "pllm.wan_conditions.v1",
+      "download_mbps": 100.0,
+      "upload_mbps": 40.0,
+      "parties": [],
+      "role_parties": []
+    },
+    "conditions_digest": "a176039fdafccebecdf05b665d08b3b63fc0600df91aa6c155354c2474f74cdb",
+    "rate_unit": "Mbps = 1000000 bits/second; 8 bits/byte",
+    "scope": "analytic access-capacity floor on covered application bodies; not measured WAN latency",
+    "assumptions": [
+      "independent full-duplex upload/download ports",
+      "each party's peers share its access port"
+    ],
+    "unmeasured": [
+      "RTT and dependent protocol rounds",
+      "headers/TLS/ACKs, loss and retries",
+      "checkpoint distribution",
+      "WAN compute/queueing latency"
+    ],
+    "measured_wan_latency_seconds": null,
+    "internet_ready": null,
+    "emulation": {
+      "schema": "pllm.measured_wan_throughput.v1",
+      "backend": "native-shared-tcp-pacer",
+      "scope": "measured local inference under enforced shared party access rates and selected inter-party delay",
+      "kernel_rate_snapshots_checked": false,
+      "native_stream_rate_snapshots_checked": true,
+      "all_link_stream_bytes": 3914048,
+      "request_all_link_stream_bytes": 3911237,
+      "request_client_stream_bytes": 84551,
+      "native_delay_snapshots_checked": true,
+      "link_conditions_digest": "44e6ce5af7c78ffb850c40dbd7500273fe07d83791415e885d3797b4a44eaecf",
+      "conditions_digest": "a176039fdafccebecdf05b665d08b3b63fc0600df91aa6c155354c2474f74cdb",
+      "inter_party_links_present": true,
+      "request_scope": "demand preparation and request execution; excludes provider startup and warmups",
+      "decode_scope": "first-to-last output interval with N-1 authoritative outputs",
+      "internet_measurement": false,
+      "runs": [
+        {
+          "request_directed_stream_bytes": {
+            "client->dealer": 24234,
+            "dealer->client": 3243,
+            "client->worker_a": 24722,
+            "worker_a->client": 3815,
+            "client->worker_b": 24722,
+            "worker_b->client": 3815,
+            "dealer->worker_a": 1475671,
+            "worker_a->dealer": 2758,
+            "dealer->worker_b": 1475671,
+            "worker_b->dealer": 2758,
+            "worker_a->worker_b": 434914,
+            "worker_b->worker_a": 434914
+          },
+          "request_all_link_stream_bytes": 3911237,
+          "request_client_stream_bytes": 84551,
+          "generated_output_tokens": 1,
+          "decode_output_tokens": null,
+          "full_seconds": 4.393192209,
+          "online_seconds": null,
+          "decode_seconds": null,
+          "end_to_end_tokens_per_second": 0.22762491428246087,
+          "online_tokens_per_second": null,
+          "decode_tokens_per_second": null
+        }
+      ],
+      "summary": {
+        "end_to_end_tokens_per_second": 0.22762491428246087,
+        "online_tokens_per_second": null,
+        "decode_tokens_per_second": null
+      }
+    },
+    "runs": [
+      {
+        "covered": {
+          "minimum_transfer_seconds": 0.5881014,
+          "bottleneck": {
+            "party_id": "dealer",
+            "direction": "upload"
+          },
+          "body_counter_coverage": "fss_client_controls_dealer_packets_acks_direct_peer_v1",
+          "parties": {
+            "client": {
+              "upload_bytes": 66175,
+              "download_bytes": 4445,
+              "upload_mbps": 40.0,
+              "upload_seconds": 0.013235,
+              "download_mbps": 100.0,
+              "download_seconds": 0.0003556
+            },
+            "dealer": {
+              "upload_bytes": 2940507,
+              "download_bytes": 22951,
+              "upload_mbps": 40.0,
+              "upload_seconds": 0.5881014,
+              "download_mbps": 100.0,
+              "download_seconds": 0.00183608
+            },
+            "worker_a": {
+              "upload_bytes": 316830,
+              "download_bytes": 1806473,
+              "upload_mbps": 40.0,
+              "upload_seconds": 0.063366,
+              "download_mbps": 100.0,
+              "download_seconds": 0.14451784
+            },
+            "worker_b": {
+              "upload_bytes": 316830,
+              "download_bytes": 1806473,
+              "upload_mbps": 40.0,
+              "upload_seconds": 0.063366,
+              "download_mbps": 100.0,
+              "download_seconds": 0.14451784
+            }
+          },
+          "wan_body_bytes": 3640342,
+          "intra_party_body_bytes": 0
+        },
+        "online": {
+          "minimum_transfer_seconds": 0.0630954,
+          "bottleneck": {
+            "party_id": "worker_a",
+            "direction": "upload"
+          },
+          "body_counter_coverage": "fss_client_controls_dealer_packets_acks_direct_peer_v1",
+          "parties": {
+            "client": {
+              "upload_bytes": 304,
+              "download_bytes": 1540,
+              "upload_mbps": 40.0,
+              "upload_seconds": 6.08e-05,
+              "download_mbps": 100.0,
+              "download_seconds": 0.0001232
+            },
+            "dealer": {
+              "upload_bytes": 0,
+              "download_bytes": 0,
+              "upload_mbps": 40.0,
+              "upload_seconds": 0.0,
+              "download_mbps": 100.0,
+              "download_seconds": 0.0
+            },
+            "worker_a": {
+              "upload_bytes": 315477,
+              "download_bytes": 314859,
+              "upload_mbps": 40.0,
+              "upload_seconds": 0.0630954,
+              "download_mbps": 100.0,
+              "download_seconds": 0.02518872
+            },
+            "worker_b": {
+              "upload_bytes": 315477,
+              "download_bytes": 314859,
+              "upload_mbps": 40.0,
+              "upload_seconds": 0.0630954,
+              "download_mbps": 100.0,
+              "download_seconds": 0.02518872
+            }
+          },
+          "wan_body_bytes": 631258,
+          "intra_party_body_bytes": 0
+        },
+        "generated_output_tokens": 1,
+        "executed_role_parties": null
+      }
+    ],
+    "summary": {
+      "online": {
+        "minimum_transfer_seconds": 0.0630954,
+        "bottleneck": {
+          "party_id": "worker_a",
+          "direction": "upload"
+        },
+        "body_counter_coverage": "fss_client_controls_dealer_packets_acks_direct_peer_v1",
+        "parties": {
+          "client": {
+            "upload_bytes": 304,
+            "download_bytes": 1540,
+            "upload_mbps": 40.0,
+            "upload_seconds": 6.08e-05,
+            "download_mbps": 100.0,
+            "download_seconds": 0.0001232
+          },
+          "dealer": {
+            "upload_bytes": 0,
+            "download_bytes": 0,
+            "upload_mbps": 40.0,
+            "upload_seconds": 0.0,
+            "download_mbps": 100.0,
+            "download_seconds": 0.0
+          },
+          "worker_a": {
+            "upload_bytes": 315477,
+            "download_bytes": 314859,
+            "upload_mbps": 40.0,
+            "upload_seconds": 0.0630954,
+            "download_mbps": 100.0,
+            "download_seconds": 0.02518872
+          },
+          "worker_b": {
+            "upload_bytes": 315477,
+            "download_bytes": 314859,
+            "upload_mbps": 40.0,
+            "upload_seconds": 0.0630954,
+            "download_mbps": 100.0,
+            "download_seconds": 0.02518872
+          }
+        },
+        "wan_body_bytes": 631258,
+        "intra_party_body_bytes": 0
+      },
+      "setup_inclusive": {
+        "minimum_transfer_seconds": 0.5881014,
+        "bottleneck": {
+          "party_id": "dealer",
+          "direction": "upload"
+        },
+        "body_counter_coverage": "fss_client_controls_dealer_packets_acks_direct_peer_v1",
+        "parties": {
+          "client": {
+            "upload_bytes": 66175,
+            "download_bytes": 4445,
+            "upload_mbps": 40.0,
+            "upload_seconds": 0.013235,
+            "download_mbps": 100.0,
+            "download_seconds": 0.0003556
+          },
+          "dealer": {
+            "upload_bytes": 2940507,
+            "download_bytes": 22951,
+            "upload_mbps": 40.0,
+            "upload_seconds": 0.5881014,
+            "download_mbps": 100.0,
+            "download_seconds": 0.00183608
+          },
+          "worker_a": {
+            "upload_bytes": 316830,
+            "download_bytes": 1806473,
+            "upload_mbps": 40.0,
+            "upload_seconds": 0.063366,
+            "download_mbps": 100.0,
+            "download_seconds": 0.14451784
+          },
+          "worker_b": {
+            "upload_bytes": 316830,
+            "download_bytes": 1806473,
+            "upload_mbps": 40.0,
+            "upload_seconds": 0.063366,
+            "download_mbps": 100.0,
+            "download_seconds": 0.14451784
+          }
+        },
+        "wan_body_bytes": 3640342,
+        "intra_party_body_bytes": 0
+      },
+      "online_generated_tokens_per_second_ceiling": 15.849015934600622,
+      "setup_inclusive_generated_tokens_per_second_ceiling": 1.7003870420985225
+    }
+  },
+  "client_body_placement": null,
+  "native_process_memory": {
+    "schema": "pllm.native_process_memory.v1",
+    "sampled_total_peak_rss_bytes": 432750592,
+    "sampled_provider_peak_rss_bytes": 312229888,
+    "samples": 137,
+    "sample_interval_seconds": 0.05,
+    "maximum_sample_span_seconds": 0.0009521669708192348,
+    "complete": true,
+    "scope": "same-window sum of client/dashboard and live provider RSS, startup through responses; includes native relay and sampler",
+    "limitations": "sampling can miss short peaks; shared pages may count in more than one process; excludes OS file cache and GPU allocations not charged to process RSS"
+  },
+  "owned_provider_retirement": {
+    "available": true,
+    "scope": "configured_topology_owned_providers",
+    "configured_roles": [
+      "dealer",
+      "worker_a",
+      "worker_b"
+    ],
+    "owners": [
+      {
+        "ordinal": 0,
+        "roles": [
+          "dealer"
+        ],
+        "initialized": true,
+        "pid": 35975,
+        "state": "retired",
+        "returncode": -15,
+        "observation_kind": "wait"
+      },
+      {
+        "ordinal": 1,
+        "roles": [
+          "worker_a"
+        ],
+        "initialized": true,
+        "pid": 35976,
+        "state": "retired",
+        "returncode": -15,
+        "observation_kind": "wait"
+      },
+      {
+        "ordinal": 2,
+        "roles": [
+          "worker_b"
+        ],
+        "initialized": true,
+        "pid": 35982,
+        "state": "retired",
+        "returncode": -15,
+        "observation_kind": "wait"
+      }
+    ],
+    "observation_complete": true,
+    "topology_close_outcome": "completed",
+    "dashboard_topology_close_outcome": "completed"
+  },
+  "provider_lifetime_usage": {
+    "schema": "pllm.provider_lifetime_usage.v1",
+    "roles": {
+      "worker_a": {
+        "coverage": "unknown",
+        "reason": "outside_local_cpu_loopback",
+        "exit_code": null,
+        "user_cpu_seconds": null,
+        "system_cpu_seconds": null,
+        "cpu_seconds": null,
+        "peak_rss_bytes": null,
+        "source": null,
+        "normal_exit": null
+      },
+      "worker_b": {
+        "coverage": "unknown",
+        "reason": "outside_local_cpu_loopback",
+        "exit_code": null,
+        "user_cpu_seconds": null,
+        "system_cpu_seconds": null,
+        "cpu_seconds": null,
+        "peak_rss_bytes": null,
+        "source": null,
+        "normal_exit": null
+      },
+      "dealer": {
+        "coverage": "unknown",
+        "reason": "outside_local_cpu_loopback",
+        "exit_code": null,
+        "user_cpu_seconds": null,
+        "system_cpu_seconds": null,
+        "cpu_seconds": null,
+        "peak_rss_bytes": null,
+        "source": null,
+        "normal_exit": null
+      }
+    },
+    "complete": false,
+    "scope": "source-present local CPU loopback provider OS process birth through exit",
+    "cpu_scope": "wait4 user+system CPU including reaped descendants",
+    "peak_rss_scope": "OS maximum individual RSS; not simultaneous provider-tree peak",
+    "aggregate_peak_rss_bytes": null,
+    "limitations": [
+      "OS exit covers executed cleanup, not proof of successful native/source/job retirement.",
+      "Forced termination is final OS usage, not clean protocol completion.",
+      "Per-process OS HWM is not simultaneous topology peak; shared pages may count twice.",
+      "CPU includes reaped descendants; RSS is an individual maximum, not their simultaneous sum.",
+      "Unreaped descendants remain outside this observation; no complete provider-tree coverage.",
+      "No client, remote, container, GPU or OS-file-cache coverage.",
+      "Failed benchmark invocations do not publish this normal-report section.",
+      "Fixed metadata uses existing coarse process allowances; no cap reduction or exact heap proof."
+    ]
+  },
+  "client_process_memory": {
+    "scope": "client and in-process dashboard; excludes provider processes and OS file cache",
+    "peak_scope": "process lifetime; multiple candidates require fresh processes for comparison",
+    "before": {
+      "rss_bytes": 98762752,
+      "lifetime_peak_rss_bytes": 98762752
+    },
+    "after": {
+      "rss_bytes": 120274944,
+      "lifetime_peak_rss_bytes": 120553472
+    }
+  },
+  "client_owned_memory": {
+    "schema": "pllm.client_owned_memory.v1",
+    "window": "benchmark_sampler_start_through_responses_before_teardown",
+    "membership_declared": false,
+    "membership_declared_before_sampling": false,
+    "sampling_coverage": "unknown_or_partial",
+    "sampled_peak_rss_sum_bytes": null,
+    "sampled_peak_rss_sum_kind": "non_atomic_same_pass_estimate_not_simultaneous_peak_bound",
+    "sampled_peak_rss_lower_bound_bytes": 120553472,
+    "lower_bound_source": "maximum_individual_RSS_observation",
+    "samples": 147,
+    "complete_member_samples": 0,
+    "missing_member_samples": 147,
+    "maximum_sample_span_seconds": 0.0009521669708192348,
+    "latest": {
+      "members": {
+        "client": {
+          "rss_bytes": 120176640,
+          "reason": null
+        }
+      },
+      "missing_members": [
+        "undeclared_client_helpers"
+      ],
+      "same_pass_rss_sum_bytes": null
+    },
+    "individual_client_hwm": {
+      "bytes": 120553472,
+      "source": "resource.getrusage(RUSAGE_SELF)",
+      "window": "client_process_birth_through_report_endpoint",
+      "coverage": "individual_process_only_not_client_group",
+      "isolated_lifetime": null
+    },
+    "lifetime_peak_rss_sum_interval": {
+      "lower_bound_bytes": null,
+      "upper_bound_bytes": null,
+      "reason": "complete_isolated_lifetime_final_individual_HWM_unavailable"
+    },
+    "physical_used_ram_peak_bytes": null,
+    "limitations": [
+      "Local owner declarations are accounting classifications, not operator trust proofs.",
+      "Sequential RSS reads have skew; same-pass sums can over- or underestimate true simultaneous peak.",
+      "Sampling misses short peaks; maximum individual observation is only a lower bound.",
+      "Shared pages count in each member RSS; sums are not physical used RAM.",
+      "Window excludes pre-sampler source resolution/import, teardown and unobserved helpers.",
+      "Current-process HWM includes earlier work; no fresh-isolation or workload-matched lifetime proof.",
+      "Remote/container providers are not client helpers by ancestry or role name.",
+      "Fixed metadata uses existing coarse process allowances; no cap reduction or allocator proof."
+    ],
+    "lifetime_owner": {
+      "schema": "pllm.client_lifetime_owner.v1",
+      "membership_complete": false,
+      "closed_client_owned_family": false,
+      "root_birth_bound": false,
+      "window": "isolated_client_group_birth_through_complete_retirement",
+      "members": {},
+      "reason": "lifetime_owner_classification_unavailable",
+      "outside_isolated_role": "unknown_including_providers_controller_shared_tracker_parent_source_and_benchmark_metadata_helpers"
+    }
+  },
+  "memory_preflight": {
+    "schema": "pllm.benchmark_memory.v1",
+    "admitted": true,
+    "requested_backend": "native",
+    "selected_backend": "native",
+    "runtime_floor_bytes": 829962832,
+    "host": {
+      "total": 34359738368,
+      "available": 12524224512,
+      "swap_used": 1737818112,
+      "disk_free": 90982027264,
+      "availability_source": "macos_mach_dispatch_v2",
+      "pressure": "normal",
+      "free": 1289584640,
+      "cached": 8003502080,
+      "purgeable": 369819648,
+      "reusable": 3231137792,
+      "reserve_bytes": 0,
+      "admission_budget_bytes": 12524224512
+    },
+    "estimate": {
+      "scope": "conservative allocation estimate; not measured peak RSS",
+      "runtime_kind": "fss",
+      "model_plan_digest": null,
+      "model_config_digest": "0c22a5ce2a3b3b92d9fcf3910be954e6e627bcf3264811cd4a77f358d2c897b8",
+      "pipeline_digest": "cc4213e476fdafde51e7835cf185d7ec65448cd4eefec3afcec680fbecde7554",
+      "max_input_tokens": 1,
+      "max_output_tokens": 2,
+      "compiled_input_bound": 1,
+      "inventory_rows": 0,
+      "kernel": "cpu",
+      "concurrent_response_bound": 1,
+      "allocation_slack_percent": 25,
+      "client_peak_bytes": 1587331300,
+      "provider_peak_bytes": {
+        "worker_a": 840179940,
+        "worker_b": 840179940,
+        "dealer": 840179940
+      },
+      "docker_provider_peak_bytes": {},
+      "native_total_peak_bytes": 4107871120,
+      "limitations": [],
+      "preparation_storage": "dealer-generated encrypted holder disk tapes",
+      "preparation_kernel": "native_trusted_dealer",
+      "preparation_roles": [
+        "dealer"
+      ],
+      "weight_storage": "public original IEEE to exact nearest-even ring50/Q12",
+      "bundle_storage": "no source checkpoint delivery measured",
+      "mask_storage": "one-use offline tape",
+      "tensor_storage": "private complete-prefix recomputation; no persistent KV",
+      "fss_admission": {
+        "source_pins": {
+          "checkpoint": "3bb824d12639fd380d0e915a77fb8568d90bd7ca492d7711e1d87d3f59897abb",
+          "source_lock": "31c120795ae1cee16c907d821a623d7bb154c3399b12c896c4b1721bbebb09d2",
+          "tokenizer": "3151e1793f70285fbc91209fcc68dc347744e1e0677cfec1465a14d25422ab8e",
+          "config": "49bd1b26c2f38fada9381bff080165283eb70383f6d0fa19b315aa394c9cbc54"
+        },
+        "source_pins_verified": true,
+        "synthetic_nonzero_pins_used": false,
+        "metadata_only": false,
+        "experiment_identity_scope": "original_experiment",
+        "numeric_admission": "native_imported_program",
+        "complete_program_resources": {
+          "capacity": "decoder",
+          "combined_reservation_bytes": 16467090,
+          "frame_bytes": 974920,
+          "initial_tokens": 1,
+          "kernels": 61,
+          "live_array_bytes_per_party": 2622480,
+          "material_bytes": 6779944,
+          "metadata_bytes": 447598,
+          "numeric_profile": "fusefss.dense-rope-checked-energy-ring50-q12.v1",
+          "online_schedule": "tensor-v1",
+          "original_input_digest": "375de8a8bb6a1b4d67fc36ce1d05628c77271ee413102a6fada5edf4778eaf50",
+          "peak_native_bytes": 9879336,
+          "primitive_requests_per_party": 4037,
+          "program_digest": "abe863300cbd50f5d7a15277319d1d588dd41ae42c9915f1e6302c60913fbd6e",
+          "public_copy_bytes": 6921509,
+          "schema": "pllm.fss.program_resources.v1",
+          "scope": "bounded-native-program-before-role-transport",
+          "selections": 2,
+          "source_digest": "d24fc626ae0461bc8d80819cf25a6b7a0b7bb252f8b6f82fbefe92e3da20382f",
+          "source_disk_bytes": 1280,
+          "source_phase_ownership": {
+            "basis": "partition_of_existing_three_metadata_copy_allowance_not_additive_reservation",
+            "compile_prepare_peak_bound": 33151691,
+            "ingestion_peak_bound": 11790951,
+            "inventory_owned_bound": 34533,
+            "plan_owned_bound": 223090,
+            "schedule_metadata_credit_floor": 426766,
+            "schedule_retained_owner_bound": 430412,
+            "scope": "logical_native_import_compile_not_global_allocator_or_python_http_rss",
+            "serialization_peak_bound": 2217886
+          },
+          "source_table_cache_bytes_per_role": 377488,
+          "vocabulary": 3,
+          "work": 64231324
+        },
+        "transport_admission": {
+          "callback_metadata_bytes_bound": 1024,
+          "capacity": "decoder",
+          "client_peak_bytes": 6384,
+          "combined_reservation_bytes": 27686886,
+          "contract_digest": "5ba7ae960b7e05755f9e257d01c8c743f2f831ae1e7a857c3392d275a1336371",
+          "cumulative_packet_bytes_per_party_bound": 3975644,
+          "delivery_batch": {
+            "body_bytes_bound": 1048576,
+            "envelope_bytes_bound": 1024,
+            "native_reservation_bytes": 2123888,
+            "python_overlap_bytes": 11014144,
+            "record_overhead_bytes": 8,
+            "records_bound": 64
+          },
+          "frames_per_party": 549,
+          "guard_capacity": 4037,
+          "guard_disk_bytes": 270336,
+          "guard_reservation_bytes": 160,
+          "initial_tokens": 1,
+          "input_digest": "375de8a8bb6a1b4d67fc36ce1d05628c77271ee413102a6fada5edf4778eaf50",
+          "input_frame_bytes": 152,
+          "kernels": 61,
+          "largest_packet_bytes": 43256,
+          "material_delivery": "batch-v1",
+          "material_receive": {
+            "native_reservation_bytes_per_holder": 101912,
+            "payload_bytes_bound": 65536,
+            "python_overlap_bytes_per_holder": 655360,
+            "records_bound": 8
+          },
+          "numeric_profile": "fusefss.dense-rope-checked-energy-ring50-q12.v1",
+          "offline_tape_storage_cpu_and_http_charges": "caller-owned-additional",
+          "output_frame_bytes": 168,
+          "peer_frame_bytes_bound": 26900,
+          "primitive_requests_per_party": 4037,
+          "program_digest": "abe863300cbd50f5d7a15277319d1d588dd41ae42c9915f1e6302c60913fbd6e",
+          "request_bytes": 248,
+          "schema": "pllm.fss.program_transport_admission.v1",
+          "scope": "program-pricing-not-request-admission",
+          "selections": 2,
+          "source_digest": "d24fc626ae0461bc8d80819cf25a6b7a0b7bb252f8b6f82fbefe92e3da20382f",
+          "vocabulary": 3,
+          "worker_input_import_bytes": 5840,
+          "worker_output_export_bytes": 5952
+        },
+        "disk_price_scope": "native transport admission after import",
+        "material_delivery": "batch-v1",
+        "material_batch_memory_scope": "shared transport price from imported native program",
+        "material_batch_python_reservation_bytes": 11014144,
+        "material_batch_native_reservation_bytes": 2123888,
+        "material_batch_native_in_kernel_owner": true,
+        "native_admission": {
+          "complete_live_accounting": null,
+          "domain_admission": null,
+          "geometry": "bounded",
+          "numeric": "not_performed",
+          "program_resources": null,
+          "range_obligations": null,
+          "rotary_f32_payloads": null,
+          "serving_qualified": false,
+          "source_minimum_owner_bytes": 2746,
+          "source_owner_reservation_bytes": null,
+          "source_pin": "caller_verified_required",
+          "tokenizer_pin": "caller_verified_required",
+          "transport_resources": null
+        },
+        "serving_qualified": false,
+        "pricing_scope": "saved_full_envelope; not_request_admission",
+        "qualification_owner_lifetime": "caller_owned; retire_before_full_topology_source_imports"
+      },
+      "incremental_owner_bounds": {
+        "client": 402659920,
+        "per_role": 402659920,
+        "client_execution": 134217728,
+        "per_role_execution": 279449600,
+        "source_metadata_preflight": 402659920
+      },
+      "allocation_owners": {
+        "client": {
+          "native_request_workspace": 8388608,
+          "metadata_parse_copies": 186488,
+          "hash_and_source_inspection_scratch": 4194304,
+          "tokenizer_parse_copies": 67108864,
+          "http_control_overlap": 12713984
+        },
+        "each_role": {
+          "native_kernel_owner": 67108864,
+          "native_source_program_owner": 105146,
+          "metadata_parse_copies": 186488,
+          "http_native_aead_tape_overlap": 100761600,
+          "source_import_scratch": 4653056,
+          "thread_stack_allowance": 8388608,
+          "tokenizer_parse_copies": 67108864,
+          "material_batch_python_overlap": 11014144,
+          "material_receive_python_overlap": 655360
+        },
+        "local_source_status": {
+          "supervisor_bytes": 27262976,
+          "per_role_bytes": 1048576,
+          "scope": "separate process overhead; no native/client cap or relay credit"
+        },
+        "execution_progress": {
+          "python_bytes_per_holder": 16384,
+          "supervisor_bytes_per_holder": 16384,
+          "scope": "holder subdivision checked under existing role cap; supervisor additive; no native owner"
+        },
+        "source_metadata_preflight_bytes_per_process": 402659920,
+        "client_sdk_supervisor_dashboard_processes": 3,
+        "relay_workspace_bytes": 33554432
+      },
+      "components": {
+        "owned_provider_retirement_raw_peak_bytes": 1048576,
+        "owned_provider_retirement_scope": "conservative raw working-set estimate; not measured or hard RSS; client only",
+        "checkpoint_bytes": 208,
+        "source_float32_bytes": 208,
+        "checkpoint_byte_count_scope": "caller_supplied_or_float32_geometry_upper_bound_not_delivery",
+        "per_engine_compiled_disk_bytes": 1280,
+        "raw_client_bundle_bytes": 0,
+        "fss_source_disk_bytes": 3840,
+        "fss_tape_disk_bytes": 8814920,
+        "fss_tape_disk_scope": "two holder tapes plus two separate native replay guards",
+        "fss_encrypted_tape_disk_bytes": 8274248,
+        "fss_guard_disk_bytes": 540672,
+        "fss_packet_bound_bytes": 16777216,
+        "fss_cumulative_packets_per_holder_bytes": 3975644,
+        "fss_tape_file_per_holder_bytes": 4137124
+      }
+    },
+    "candidates": {
+      "native": {
+        "admitted": true,
+        "reasons": [],
+        "required_host_bytes": 4149814160,
+        "docker": null,
+        "expected_peak_bytes": 3319851328,
+        "safety_margin_bytes": 829962832,
+        "required_disk_bytes": 2156302408
+      },
+      "docker": {
+        "admitted": false,
+        "reasons": [
+          "selected runtime requires native role owners; Docker is not admitted",
+          "Docker memory capacity is unavailable"
+        ],
+        "required_host_bytes": 4107871120,
+        "docker": null,
+        "expected_peak_bytes": 3286296896,
+        "safety_margin_bytes": 821574224,
+        "required_disk_bytes": 2156302408
+      }
+    },
+    "enforced_wan": true,
+    "admission_scope": "complete_topology_before_children",
+    "full_topology_admitted": true,
+    "reservation_scope": "process_local_logical_memory_and_disk; not_filesystem_or_cross_process_quota",
+    "source_qualification": {
+      "wall_seconds": 0.029433874879032373,
+      "process_cpu_seconds": 0.02894399999999997,
+      "scope": "coordinator_source_import_native_pricing_and_admission_before_children",
+      "included_in_cold_cpu": true,
+      "native_program_priced": true,
+      "owner_retired": true,
+      "completed": true
+    }
+  },
+  "memory_guard": {
+    "minimum_host_available_bytes": 12286246912,
+    "maximum_host_swap_growth_bytes": 0,
+    "tripped": false,
+    "scope": "0.25-second host pressure samples; not a peak client-memory measurement"
+  },
+  "native_network_accounting": {
+    "schema": "pllm.native_network_accounting.v1",
+    "samples": {
+      "startup": {
+        "wan_emulation": {
+          "schema": "pllm.native_wan.v1",
+          "backend": "native-shared-tcp-pacer",
+          "enforced": true,
+          "conditions": {
+            "schema": "pllm.wan_conditions.v1",
+            "download_mbps": 100.0,
+            "upload_mbps": 40.0,
+            "parties": [],
+            "role_parties": []
+          },
+          "conditions_digest": "a176039fdafccebecdf05b665d08b3b63fc0600df91aa6c155354c2474f74cdb",
+          "role_parties": {
+            "client": "client",
+            "dealer": "dealer",
+            "worker_a": "worker_a",
+            "worker_b": "worker_b"
+          },
+          "burst_bytes": 16384,
+          "read_chunk_bytes": 8192,
+          "max_connections": 32,
+          "elapsed_seconds": 2.004464375320822,
+          "parties": {
+            "client": {
+              "upload": {
+                "bytes_per_second": 5000000.0,
+                "admitted_bytes": 1350
+              },
+              "download": {
+                "bytes_per_second": 12500000.0,
+                "admitted_bytes": 1461
+              }
+            },
+            "dealer": {
+              "upload": {
+                "bytes_per_second": 5000000.0,
+                "admitted_bytes": 483
+              },
+              "download": {
+                "bytes_per_second": 12500000.0,
+                "admitted_bytes": 450
+              }
+            },
+            "worker_a": {
+              "upload": {
+                "bytes_per_second": 5000000.0,
+                "admitted_bytes": 489
+              },
+              "download": {
+                "bytes_per_second": 12500000.0,
+                "admitted_bytes": 450
+              }
+            },
+            "worker_b": {
+              "upload": {
+                "bytes_per_second": 5000000.0,
+                "admitted_bytes": 489
+              },
+              "download": {
+                "bytes_per_second": 12500000.0,
+                "admitted_bytes": 450
+              }
+            }
+          },
+          "directed_stream_bytes": {
+            "client->dealer": 450,
+            "dealer->client": 483,
+            "client->worker_a": 450,
+            "worker_a->client": 489,
+            "client->worker_b": 450,
+            "worker_b->client": 489
+          },
+          "total_stream_bytes": 2811,
+          "client_stream_bytes": 2811,
+          "scope": "rate-admitted TCP payload; HTTP/WebSocket/TLS framing included; each directed stream counted once",
+          "excluded": [
+            "IP/TCP headers, ACKs and retransmissions",
+            "telemetry",
+            "checkpoint distribution"
+          ],
+          "link_conditions": {
+            "schema": "pllm.link_conditions.v1",
+            "latency_ms": 2.5,
+            "bytes_per_second": null,
+            "loss_fraction": 0.0,
+            "seed": 42
+          },
+          "link_conditions_digest": "44e6ce5af7c78ffb850c40dbd7500273fe07d83791415e885d3797b4a44eaecf",
+          "delay_scope": "per-inter-party-direction propagation after rate admission; no TCP handshake emulation",
+          "delay_buffer_bytes": 8388608,
+          "delay_slots": 1024,
+          "delayed_chunks": 0,
+          "peak_delayed_chunks": 3
+        }
+      },
+      "warmups": [],
+      "runs": [
+        {
+          "before": {
+            "wan_emulation": {
+              "schema": "pllm.native_wan.v1",
+              "backend": "native-shared-tcp-pacer",
+              "enforced": true,
+              "conditions": {
+                "schema": "pllm.wan_conditions.v1",
+                "download_mbps": 100.0,
+                "upload_mbps": 40.0,
+                "parties": [],
+                "role_parties": []
+              },
+              "conditions_digest": "a176039fdafccebecdf05b665d08b3b63fc0600df91aa6c155354c2474f74cdb",
+              "role_parties": {
+                "client": "client",
+                "dealer": "dealer",
+                "worker_a": "worker_a",
+                "worker_b": "worker_b"
+              },
+              "burst_bytes": 16384,
+              "read_chunk_bytes": 8192,
+              "max_connections": 32,
+              "elapsed_seconds": 2.0047579160891473,
+              "parties": {
+                "client": {
+                  "upload": {
+                    "bytes_per_second": 5000000.0,
+                    "admitted_bytes": 1350
+                  },
+                  "download": {
+                    "bytes_per_second": 12500000.0,
+                    "admitted_bytes": 1461
+                  }
+                },
+                "dealer": {
+                  "upload": {
+                    "bytes_per_second": 5000000.0,
+                    "admitted_bytes": 483
+                  },
+                  "download": {
+                    "bytes_per_second": 12500000.0,
+                    "admitted_bytes": 450
+                  }
+                },
+                "worker_a": {
+                  "upload": {
+                    "bytes_per_second": 5000000.0,
+                    "admitted_bytes": 489
+                  },
+                  "download": {
+                    "bytes_per_second": 12500000.0,
+                    "admitted_bytes": 450
+                  }
+                },
+                "worker_b": {
+                  "upload": {
+                    "bytes_per_second": 5000000.0,
+                    "admitted_bytes": 489
+                  },
+                  "download": {
+                    "bytes_per_second": 12500000.0,
+                    "admitted_bytes": 450
+                  }
+                }
+              },
+              "directed_stream_bytes": {
+                "client->dealer": 450,
+                "dealer->client": 483,
+                "client->worker_a": 450,
+                "worker_a->client": 489,
+                "client->worker_b": 450,
+                "worker_b->client": 489
+              },
+              "total_stream_bytes": 2811,
+              "client_stream_bytes": 2811,
+              "scope": "rate-admitted TCP payload; HTTP/WebSocket/TLS framing included; each directed stream counted once",
+              "excluded": [
+                "IP/TCP headers, ACKs and retransmissions",
+                "telemetry",
+                "checkpoint distribution"
+              ],
+              "link_conditions": {
+                "schema": "pllm.link_conditions.v1",
+                "latency_ms": 2.5,
+                "bytes_per_second": null,
+                "loss_fraction": 0.0,
+                "seed": 42
+              },
+              "link_conditions_digest": "44e6ce5af7c78ffb850c40dbd7500273fe07d83791415e885d3797b4a44eaecf",
+              "delay_scope": "per-inter-party-direction propagation after rate admission; no TCP handshake emulation",
+              "delay_buffer_bytes": 8388608,
+              "delay_slots": 1024,
+              "delayed_chunks": 0,
+              "peak_delayed_chunks": 3
+            }
+          },
+          "after": {
+            "wan_emulation": {
+              "schema": "pllm.native_wan.v1",
+              "backend": "native-shared-tcp-pacer",
+              "enforced": true,
+              "conditions": {
+                "schema": "pllm.wan_conditions.v1",
+                "download_mbps": 100.0,
+                "upload_mbps": 40.0,
+                "parties": [],
+                "role_parties": []
+              },
+              "conditions_digest": "a176039fdafccebecdf05b665d08b3b63fc0600df91aa6c155354c2474f74cdb",
+              "role_parties": {
+                "client": "client",
+                "dealer": "dealer",
+                "worker_a": "worker_a",
+                "worker_b": "worker_b"
+              },
+              "burst_bytes": 16384,
+              "read_chunk_bytes": 8192,
+              "max_connections": 32,
+              "elapsed_seconds": 7.133547083009034,
+              "parties": {
+                "client": {
+                  "upload": {
+                    "bytes_per_second": 5000000.0,
+                    "admitted_bytes": 75028
+                  },
+                  "download": {
+                    "bytes_per_second": 12500000.0,
+                    "admitted_bytes": 12334
+                  }
+                },
+                "dealer": {
+                  "upload": {
+                    "bytes_per_second": 5000000.0,
+                    "admitted_bytes": 2955068
+                  },
+                  "download": {
+                    "bytes_per_second": 12500000.0,
+                    "admitted_bytes": 30200
+                  }
+                },
+                "worker_a": {
+                  "upload": {
+                    "bytes_per_second": 5000000.0,
+                    "admitted_bytes": 441976
+                  },
+                  "download": {
+                    "bytes_per_second": 12500000.0,
+                    "admitted_bytes": 1935757
+                  }
+                },
+                "worker_b": {
+                  "upload": {
+                    "bytes_per_second": 5000000.0,
+                    "admitted_bytes": 441976
+                  },
+                  "download": {
+                    "bytes_per_second": 12500000.0,
+                    "admitted_bytes": 1935757
+                  }
+                }
+              },
+              "directed_stream_bytes": {
+                "client->dealer": 24684,
+                "dealer->client": 3726,
+                "client->worker_a": 25172,
+                "worker_a->client": 4304,
+                "client->worker_b": 25172,
+                "worker_b->client": 4304,
+                "dealer->worker_a": 1475671,
+                "worker_a->dealer": 2758,
+                "dealer->worker_b": 1475671,
+                "worker_b->dealer": 2758,
+                "worker_a->worker_b": 434914,
+                "worker_b->worker_a": 434914
+              },
+              "total_stream_bytes": 3914048,
+              "client_stream_bytes": 87362,
+              "scope": "rate-admitted TCP payload; HTTP/WebSocket/TLS framing included; each directed stream counted once",
+              "excluded": [
+                "IP/TCP headers, ACKs and retransmissions",
+                "telemetry",
+                "checkpoint distribution"
+              ],
+              "link_conditions": {
+                "schema": "pllm.link_conditions.v1",
+                "latency_ms": 2.5,
+                "bytes_per_second": null,
+                "loss_fraction": 0.0,
+                "seed": 42
+              },
+              "link_conditions_digest": "44e6ce5af7c78ffb850c40dbd7500273fe07d83791415e885d3797b4a44eaecf",
+              "delay_scope": "per-inter-party-direction propagation after rate admission; no TCP handshake emulation",
+              "delay_buffer_bytes": 8388608,
+              "delay_slots": 1024,
+              "delayed_chunks": 0,
+              "peak_delayed_chunks": 16
+            }
+          }
+        }
+      ]
+    },
+    "scope": "native shared TCP-stream caps; kernel headers/retransmissions and telemetry excluded"
+  },
+  "experiment": {
+    "name": "generated-fss-checked-energy-feedback",
+    "configuration_digest": "96202541c0be5ced5e5b072c0201076eda7973433af7719bb093e35b63a97790",
+    "pipeline_digest": "cc4213e476fdafde51e7835cf185d7ec65448cd4eefec3afcec680fbecde7554"
+  }
+}
