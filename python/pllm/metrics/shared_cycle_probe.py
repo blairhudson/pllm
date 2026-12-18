@@ -15,6 +15,7 @@ import numpy as np
 
 from pllm.deployment.network import LinkConditions, integer
 from pllm.deployment.wan import BENCHMARK_WAN
+from pllm.runtime.shared_adaptive import ADAPTIVE_FLOOR_LIMIT, ADAPTIVE_KEY_LIMIT
 from pllm.runtime.shared_compact_prep import CompactPreparationDealer, CompactPrepFormat
 from pllm.runtime.shared_cycle import CyclePhase, SharedCycleStock
 from pllm.runtime.shared_cycle_wide import CycleLookups, packetize_wide_preparation
@@ -239,6 +240,22 @@ async def _execute_row(link, plan, expected, prepared) -> dict:
             runner.cancel()
 
 
+def _cycle_demand(stages, lookup_stages):
+    """Count public schedule demand before any one-use material is issued."""
+    floors = sum(prod(slot.shape) for slots, _, _ in stages for slot in slots)
+    lookups = [slot for step in lookup_stages for slot in step]
+    opened = floors + sum(slot.elements for slot in lookups)
+    # One exchange per operation, ignoring carry and conversion rounds.
+    # This is a floor for the unbatched schedule, not a dependency proof.
+    rounds = [len(slots) + len(core) + len(step)
+              for (slots, core, _), step in zip(stages, lookup_stages, strict=True)]
+    return dict(
+        floor_elements=opened, floor_element_limit=ADAPTIVE_FLOOR_LIMIT,
+        lookup_key_bytes_per_party=sum(slot.key_bytes for slot in lookups),
+        key_limit_per_party=ADAPTIVE_KEY_LIMIT, unbatched_min_exchanges_by_step=rounds,
+    )
+
+
 async def _measure_cycles(link, plan, prompt, expected, method, native_threads, count):
     graph = json.dumps(
         ["shared-cycle.v1", asdict(plan), method], sort_keys=True, default=np.ndarray.tolist,
@@ -248,6 +265,10 @@ async def _measure_cycles(link, plan, prompt, expected, method, native_threads, 
     for floors, core in plan.schedule(lookup_stages=lookup_stages):
         slots, carries = exact_probe_schedule(floors, "hybrid_tree")
         stages.append((slots, core, carries))
+    demand = _cycle_demand(stages, lookup_stages)
+    if demand["floor_elements"] > demand["floor_element_limit"]:
+        return dict(method=method, status="preparation_refused", demand=demand,
+                    error="exact session exceeds aggregate opening budget")
     lookups = CycleLookups.bind(digest, lookup_stages, stages) if any(lookup_stages) else None
     stock = SharedCycleStock()
 
@@ -262,7 +283,7 @@ async def _measure_cycles(link, plan, prompt, expected, method, native_threads, 
         try:
             initial = await fill()
         except _CyclePreparationRefused as exc:
-            return dict(method=method, status="preparation_refused", error=str(exc))
+            return dict(method=method, status="preparation_refused", demand=demand, error=str(exc))
         full_began = perf_counter()
         for index in range(count):
             began = perf_counter()
@@ -291,7 +312,7 @@ async def _measure_cycles(link, plan, prompt, expected, method, native_threads, 
     stocked = sum(cycle["pre_stocked_response_seconds"] for cycle in cycles)
     online = sum(step["online_seconds"] for cycle in cycles for step in cycle["execution"]["steps"])
     return dict(
-        method=method, status="measured", initial=initial, cycles=cycles, committed_tokens=decisions,
+        method=method, status="measured", demand=demand, initial=initial, cycles=cycles, committed_tokens=decisions,
         full_wall_seconds=full, cold_wall_seconds=cold, pre_stocked_wall_seconds=stocked,
         peer_step_seconds=online, full_tokens_per_second=decisions / full,
         cold_tokens_per_second=decisions / cold, pre_stocked_tokens_per_second=decisions / stocked,

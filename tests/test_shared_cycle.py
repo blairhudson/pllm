@@ -266,6 +266,24 @@ async def test_compact_dealer_refill_preserves_prefixes_and_charges_all_key_type
 
 
 @pytest.mark.asyncio
+async def test_over_cap_lookup_schedule_reports_demand_before_issuance(monkeypatch):
+    async def unexpected(*args, **kwargs):
+        pytest.fail("over-cap response reached issuance")
+
+    monkeypatch.setattr(probe, "_prepare_row", unexpected)
+    report = await probe.run_shared_cycle_probe(
+        decisions=48, cycles=2, native_threads=0, methods=("indexed", "fused"), reuse_attention=True,
+    )
+    indexed, fused = report["arms"]
+    assert indexed["status"] == fused["status"] == "preparation_refused"
+    demand = fused["demand"]
+    assert indexed["demand"]["floor_elements"] > demand["floor_elements"] == 28_272
+    assert demand["floor_element_limit"] == 16_384
+    assert demand["lookup_key_bytes_per_party"] == 2_599_456 > demand["key_limit_per_party"]
+    assert demand["unbatched_min_exchanges_by_step"] == [56] * 24
+
+
+@pytest.mark.asyncio
 async def test_delivered_lookup_records_match_oracle_and_charge_each_consumed_step():
     report = await probe.run_shared_cycle_probe(
         decisions=4, cycles=2, native_threads=0, rtt_ms=1,
@@ -275,6 +293,7 @@ async def test_delivered_lookup_records_match_oracle_and_charge_each_consumed_st
     for arm in report["arms"]:
         assert arm["status"] == "measured"
         fill = arm["initial"]
+        assert arm["demand"]["floor_elements"] == fill["floor_elements"]
         for cycle in arm["cycles"]:
             assert cycle["executed_session_id"] == fill["session_id"]
             assert cycle["execution"]["depleted_entries_by_party"] == [0, 0]
@@ -284,6 +303,7 @@ async def test_delivered_lookup_records_match_oracle_and_charge_each_consumed_st
                 reference = prefixes
             assert prefixes == reference
             assert all(step["lookup_key_bytes_per_party"] > 0 for step in steps)
+            assert sum(s["lookup_key_bytes_per_party"] for s in steps) == arm["demand"]["lookup_key_bytes_per_party"]
             for field, total in (("masks", "floor_elements"), ("key_bytes", "keys_and_direct_tables_per_party"),
                                  ("body_bytes", "material_body_bytes_per_party")):
                 assert sum(s["material_per_party"][field] for s in steps) == fill[total]
