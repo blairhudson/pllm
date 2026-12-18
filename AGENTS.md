@@ -28,6 +28,10 @@
 
 ## Reusable implementation
 
+- Always run experiments through PLLM SDK components. Extend or add reusable SDK
+  components for missing methods, scheduling, transport, and metrics. Keep scripts
+  thin: choose inputs and comparison arms, call the SDK, and report results.
+  Retain useful components and tests even when an arm loses.
 - Before implementing a paper, audit existing primitives, components, capabilities,
   source/import owners, scheduling, transport, and admission machinery.
 - Reuse or extend shared model-/method-neutral contracts. Extract shared code when

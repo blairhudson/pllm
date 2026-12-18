@@ -2,6 +2,9 @@
 
 Work proceeds through evidence gates. Parallel research starts only after contracts stabilize.
 
+The [client-light WAN experiment plan](client-light-wan.md) tracks the anchor-plus-pool
+research path from dense 0.5B inference to sparse 35B-A3B inference.
+
 1. Preserve current API, baseline artifacts, provenance, and missing numeric locks.
 2. Stabilize configuration, component, plan, lock, source, measurement, and assurance schemas.
 3. Add typed representations, conversions, material lifetimes, and compatibility diagnostics around
