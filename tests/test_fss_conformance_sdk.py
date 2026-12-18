@@ -684,12 +684,14 @@ def test_qwen2_three_child_sdk_final_oracle_and_large_tape(
         client._core._result_hook = captured.append
         response = client.responses.create(input="hello", max_output_tokens=3, store=False)
         result, = captured
-        assert tuple(f.name for f in dataclasses.fields(result)) == ("selected",)
+        assert tuple(f.name for f in dataclasses.fields(result)) == ("selected", "tape_records")
+        assert '"tape_records"' not in response.model_dump_json()
         assert result.selected == tuple(final["generated_ids"])
         assert response.usage.input_tokens == 2 and response.usage.output_tokens == 3
         assert response.status == "incomplete"
         assert not client._core.records
         assert set(records) == set(HOLDERS)
+        assert result.tape_records == tuple(records[role][1] for role in HOLDERS)
         assert all(written == read and read > 4096 for written, read in records.values())
         assert_retired(client._core)
         assert not calls_overflow, "FSS control call observation exceeded 17 calls"

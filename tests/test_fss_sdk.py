@@ -92,6 +92,14 @@ def assert_retired(core):
     raise AssertionError("FSS native/HTTP owners did not retire")
 
 
+def checked_selection(result):
+    # Internal audit also receives the two holders' public tape counts.
+    assert tuple(f.name for f in dataclasses.fields(result)) == ("selected", "tape_records")
+    assert type(result.tape_records) is tuple and len(result.tape_records) == 2
+    assert all(type(n) is int and 0 < n < 1 << 32 for n in result.tape_records)
+    return result.selected
+
+
 @pytest.mark.parametrize("prompt", ["hello", {"kind": "token_ids", "ids": [1]}],
                          ids=["text", "token-ids"])
 def test_sdk_exact_f3_final_only_fixed_count_and_three_real_children(tmp_path, monkeypatch, prompt):
@@ -131,8 +139,8 @@ def test_sdk_exact_f3_final_only_fixed_count_and_three_real_children(tmp_path, m
         client._core._result_hook = captured.append
         response = client.responses.create(input=prompt, max_output_tokens=2, store=False)
         result, = captured
-        assert tuple(f.name for f in dataclasses.fields(result)) == ("selected",)
-        assert result.selected == F3_EXPECTED
+        assert checked_selection(result) == F3_EXPECTED
+        assert '"tape_records"' not in response.model_dump_json()
         assert response.usage.input_tokens == 1
         assert response.usage.output_tokens == 2  # Includes private feedback after EOS=0.
         assert response.output_text == "zero zero"
@@ -422,8 +430,7 @@ def test_selected_twenty_dense_rope_public_sdk_real_qualification_and_private_fe
         return await post(self, index, action, *args, **kwargs)
 
     def observe_result(result):
-        results.append((tuple(field.name for field in dataclasses.fields(result)),
-                        tuple(result.selected)))
+        results.append(checked_selection(result))
 
     def no_additional_parent_tensor_import(*args, **kwargs):
         pytest.fail("response imported additional parent role tensor values after qualification")
@@ -461,7 +468,8 @@ def test_selected_twenty_dense_rope_public_sdk_real_qualification_and_private_fe
             with monkeypatch.context() as response_guard:
                 response_guard.setattr(fss_source, "load_role_source", no_additional_parent_tensor_import)
                 response = client.responses.create(input="hello", max_output_tokens=2, store=False)
-            assert results == [(("selected",), expected_ids)]
+            assert results == [expected_ids]
+            assert '"tape_records"' not in response.model_dump_json()
             # One rendered input token and two selections require one nonempty
             # decode after prefill. The independent native oracle stays separate.
             assert response.usage.input_tokens == 1
@@ -495,7 +503,7 @@ def test_selected_twenty_dense_rope_public_sdk_real_qualification_and_private_fe
                 client.responses.create(input="hello", previous_response_id=response.id, max_output_tokens=1)
             assert_retired(client._core)
             assert not client._core.records
-            assert results == [(("selected",), expected_ids)]
+            assert results == [expected_ids]
             assert selected.canonical_bytes() == original_bytes
             assert selected.configuration_digest() == original_configuration
             assert selected.pipeline.digest() == original_composition
