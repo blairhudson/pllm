@@ -409,6 +409,9 @@ fn checked_rms_material_payload_matches_quote() {
                             let shape = descriptor.shape();
                             let bits = descriptor.word().bits;
                             let (private, public, bit_count) = predicate_body(body, bits, shape).unwrap();
+                            let encoded = private - 8 * (1 + bit_count)
+                                - shape.boolean_ands * crate::shared_wide_product::ring::TRIPLE_BYTES;
+                            assert_eq!(dp.step_transport_and_key_bytes(pa).unwrap().1, encoded);
                             if ctx.operation[..4] == [1, 4, 0, 0] {
                                 assert_eq!((shape.queries, shape.vm_ops, bit_count, shape.boolean_ands), (2, 9, 3, 1));
                             }

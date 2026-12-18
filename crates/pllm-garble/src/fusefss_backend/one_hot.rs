@@ -106,6 +106,13 @@ pub struct Resources {
     /// Includes both role owners, issuance crypto scratch, and both packet exports.
     pub combined_reservation_bytes: usize,
 }
+impl Resources {
+    pub(super) fn encoded_dcf_bytes_per_party(&self) -> usize {
+        // Nonconstant domains carry exactly one key and one u64 mask share.
+        self.private_material_bytes_per_party - self.dcf_keys_per_party * 8
+    }
+}
+
 pub fn resources(spec: Spec) -> Result<Resources, Error> {
     let b = spec.bits()?;
     let n = 1usize << b;

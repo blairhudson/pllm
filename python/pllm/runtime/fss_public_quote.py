@@ -12,6 +12,7 @@ from .fss_source import FssSourceError, _FRAME, _document, _rotary_frames
 
 _PROFILE = FuseFssSourceDecoder.DENSE_ROPE_CHECKED_ENERGY_NUMERIC_PROFILE
 _GENERATED_Q12_BYTES = 32 << 20
+_SINGLE_LAYER_Q12_BYTES = 128 << 20
 _F32_FRAME_VALUES = _FRAME // 4
 _SCHEDULES = ("tensor-v1", "tensor-rms-v1")
 
@@ -35,21 +36,26 @@ def describe_checked_energy_geometry(config: bytes, *, input_rows: int, selectio
 
 def describe_generated_checked_energy(
     config: bytes, *, input_rows: int, selections: int, schedule: str,
+    single_layer: bool = False,
 ) -> dict:
     """Price a small Qwen2-shaped zero-weight/unit-RMS source with native ceilings.
 
     Synthetic weights enter through the normal checked importer in bounded
     frames. Only the joined-ARS description escapes; no execution owner or
-    dealer material is created. Config-only geometry can be much larger.
+    dealer material is created. Explicit single-layer probes allow up to
+    128 MiB of generated Q12 values. Config-only geometry can be much larger.
     """
     if schedule not in FuseFssSourceDecoder.TENSOR_SCHEDULES:
         raise FssSourceError("FuseFSS generated quote requires a tensor schedule")
     owner = _builder(config, input_rows, selections)
     try:
         geometry = _document(owner.metadata(), "native import geometry")
-        if geometry["source_q12_value_bytes"] > _GENERATED_Q12_BYTES:
-            raise FssSourceError("FuseFSS generated quote exceeds 32 MiB of Q12 payload")
         model = json.loads(config)
+        if single_layer and model.get("num_hidden_layers") != 1:
+            raise FssSourceError("FuseFSS single-layer quote requires exactly one layer")
+        limit = _SINGLE_LAYER_Q12_BYTES if single_layer else _GENERATED_Q12_BYTES
+        if geometry["source_q12_value_bytes"] > limit:
+            raise FssSourceError(f"FuseFSS generated quote exceeds {limit >> 20} MiB of Q12 payload")
         if model.get("model_type") != "qwen2":
             raise FssSourceError("FuseFSS generated quote requires Qwen2 source layout")
         theta = model.get("rope_theta")
@@ -141,3 +147,63 @@ def _project_norm_delta(baseline_quote, parallel_quote, quoted_sites, target_sit
             raise FssSourceError(f"FuseFSS {key} delta is not divisible by the RMS site count")
         projected[key] = per_site * target_sites
     return projected
+
+
+_ROW_LOCAL = frozenset({"embedding", "linear", "norm", "product", "activation", "rotary"})
+_RETAINED = frozenset({"scores", "scale", "softmax", "values", "argmax", "validity_mask", "other"})
+_LAYER_COUNTERS = (
+    "fresh_material_bytes_both_holders",
+    "encoded_dcf_bytes_both_holders",
+    "triple_bytes_both_holders",
+    "peer_frame_bytes_both_holders",
+    "peer_frames_per_holder",
+)
+
+
+def compare_generated_kv_replay(config: bytes, *, input_rows: int, schedule: str) -> dict:
+    """Price two selections and estimate removing only second-pass row replay.
+
+    Keep padded prefill, both full attention walks and request-wide checks.
+    Independently quote the padded and single-row shapes: bounded scheduling
+    makes sends nonlinear in row count. The final linear head occurs once in
+    each shape, so it cancels in the difference. No KV runtime is constructed.
+    """
+    def quote(rows, selections):
+        arm = describe_generated_checked_energy(
+            config, input_rows=rows, selections=selections, schedule=schedule, single_layer=True,
+        )
+        if arm["extent"] != "complete":
+            raise FssSourceError("FuseFSS KV projection requires complete kernel walks")
+        return arm
+
+    replay = quote(input_rows, 2)
+    padded = quote(input_rows + 1, 1)
+    single = quote(1, 1)
+    estimate = {}
+    for counter in _LAYER_COUNTERS:
+        full, batch, row = (
+            arm["floor_transport"][counter + "_by_operator"] for arm in (replay, padded, single)
+        )
+        for groups, arm in zip((full, batch, row), (replay, padded, single), strict=True):
+            if (groups.keys() != _ROW_LOCAL | _RETAINED
+                    or sum(groups.values()) != arm["floor_transport"][counter]):
+                raise FssSourceError(f"FuseFSS inconsistent {counter} attribution")
+        if any(full[op] != 2 * batch[op] for op in _ROW_LOCAL):
+            raise FssSourceError(f"FuseFSS padded control does not reproduce {counter}")
+        projected = {
+            op: batch[op] + row[op] if op in _ROW_LOCAL else cost
+            for op, cost in full.items()
+        }
+        estimate[counter + "_by_operator"] = projected
+        estimate[counter] = sum(projected.values())
+    estimate["mask_and_auxiliary_bytes_both_holders"] = (
+        estimate["fresh_material_bytes_both_holders"]
+        - estimate["encoded_dcf_bytes_both_holders"]
+        - estimate["triple_bytes_both_holders"]
+    )
+    return {
+        "prefix_replay": replay,
+        "padded_selection_control": padded,
+        "single_row_control": single,
+        "resident_kv_full_attention_estimate": estimate,
+    }

@@ -83,9 +83,23 @@ impl<'a> Material<'a> {
 }
 
 impl<'a> Plan<'a> {
+    /// Logical private bytes for one product across both recipients.
+    pub const TRIPLE_PAIR_BYTES: usize = 2 * crate::shared_wide_product::ring::TRIPLE_BYTES;
+
     /// Public per-step geometry, without issuance or private compilation. Local
     /// arithmetic steps cannot receive material and return Domain.
     pub fn step_transport_resources(&self, pc: usize) -> Result<StepTransportResources, Error> {
+        Ok(self.step_transport_and_key_bytes(pc)?.0)
+    }
+
+    /// Return the same packet quote and just the encoded DCF bytes per party.
+    /// Masks, affine base shares, predicate immediates and triples are distinct.
+    pub fn step_transport_and_key_bytes(&self, pc: usize) -> Result<(StepTransportResources, usize), Error> {
+        let encoded = |bits, output, count| {
+            let key = crate::compact_dcf::RingComparison::resources(bits, output)
+                .map_err(crate::fusefss_backend::primitive_error)?;
+            mul(count, key.encoded_key_bytes)
+        };
         match self.instruction(pc)? {
             Instruction::ReferenceComparison(value, signed, threshold) => {
                 let n = predicates::typed_comparison::native_heap_safe_resources(
@@ -93,21 +107,21 @@ impl<'a> Plan<'a> {
                         input_bits: self.register(value)?.bits, signed, threshold,
                     })?;
                 let q = reference_comparison::layout_quote()?;
-                Ok(StepTransportResources {
+                Ok((StepTransportResources {
                     packet_bytes_bound: n.native.packet_bytes,
                     decoded_party_reservation_bytes: add(q.retained, n.resident_bytes)?,
                     import_temporary_bytes: add(n.native.import_reservation_bytes, n.delta_bytes)?,
                     import_overlap_bytes: add(q.retained, n.import_bytes)?,
                     export_overlap_bytes: add(q.retained, n.export_bytes)?,
-                })
+                }, n.native.key.encoded_key_bytes))
             }
             Instruction::Convert(..) | Instruction::Multiply(..) | Instruction::Select(..) => {
                 let r = conversions::resources(self.conversion_spec(pc)?)?;
-                step_cost(
+                Ok((step_cost(
                     add(ENVELOPE_BYTES, r.private_material_bytes_per_party)?,
                     r.party_reservation_bytes,
                     0,
-                )
+                )?, r.dcf_encoded_bytes_per_party))
             }
             Instruction::Predicate(value, signed, threshold) => {
                 let _scratch = self.lease.budget.reserve(DESCRIPTOR_SCRATCH)?;
@@ -116,51 +130,53 @@ impl<'a> Plan<'a> {
                     Descriptor::simple_comparison(self.register(value)?.bits, signed, threshold)
                         .map_err(descriptor_error)?;
                 let r = predicates::resources(&descriptor)?;
-                step_cost(
+                Ok((step_cost(
                     r.material_packet_bytes_bound,
                     r.party_reservation_bytes,
                     DESCRIPTOR_SCRATCH,
-                )
+                )?, encoded(self.register(value)?.bits, 1, r.dcf_keys_per_party)?))
             }
             Instruction::Lookup(_, table) => {
-                let r = self.tables[table].resources(1)?;
+                let table = &self.tables[table];
+                let r = table.resources(1)?;
                 let temporary = r
                     .issuance_reservation_bytes
                     .checked_sub(mul(2, r.party_reservation_bytes)?)
                     .ok_or(Error::Resource)?;
-                step_cost(
+                Ok((step_cost(
                     add(ENVELOPE_BYTES, r.private_key_bytes_per_party)?,
                     r.party_reservation_bytes,
                     temporary,
-                )
+                )?, encoded(table.bits(), table.output_bits(), r.dcf_keys_per_party)?))
             }
-            Instruction::Gelu(_) => {
+            Instruction::Gelu(value) => {
                 let public =
                     CompiledGelu::with_backend(self.lease.budget, LookupBackend::PublicBoundary)?;
                 let r = public.resources(1)?;
-                step_cost(
+                let bits = self.register(value)?.bits;
+                Ok((step_cost(
                     add(ENVELOPE_BYTES, r.issuance.party_key_logical_bytes)?,
                     r.issuance.party_reservation_bytes,
                     r.descriptor_reservation_bytes,
-                )
+                )?, encoded(bits, bits, r.issuance.dcf_keys_per_party)?))
             }
             Instruction::CompactTokenOneHot(_) => {
                 let r = one_hot::resources(self.one_hot_spec(pc)?)?;
                 // Native party reservation includes output, full-domain scratch,
                 // key storage and the Party moved into the adapter's Box.
-                step_cost(
+                Ok((step_cost(
                     r.material_packet_bytes_per_party,
                     r.party_reservation_bytes,
                     0,
-                )
+                )?, r.encoded_dcf_bytes_per_party()))
             }
             Instruction::BoundedTableLookup(..) => {
                 let r = one_hot::resources(self.bounded_lookup_spec(pc)?)?;
-                step_cost(
+                Ok((step_cost(
                     r.material_packet_bytes_per_party,
                     add(r.party_reservation_bytes, bounded_lookup_extra_bytes())?,
                     0,
-                )
+                )?, r.encoded_dcf_bytes_per_party()))
             }
             _ => Err(Error::Domain),
         }

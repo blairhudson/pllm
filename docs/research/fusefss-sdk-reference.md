@@ -1225,6 +1225,29 @@ Current [SDK quotes](../evidence/fusefss-sdk/width/README.md) report
 For partial walks these counters cover priced kernels only. The generated
 checked-energy comparison does not supply a trained-model pair count.
 
+#### Fresh material and prefix replay
+
+The native `floor_transport` census splits logical private material across
+both holders into encoded distributed comparison function (DCF) keys,
+triple shares (48 bytes per pair), and the remaining masks and auxiliary
+shares. The latter include predicate immediates and affine base shares.
+Subtract the first two per-operator counters from the corresponding fresh
+material counter to obtain that operator's residual. Packet envelopes,
+public descriptors and peer frames are separate. Peer bytes count both
+directions; sends count one holder.
+
+[`compare_generated_kv_replay`](../../python/pllm/runtime/fss_public_quote.py)
+uses three complete joined-ARS walks of a generated single-layer source:
+two selections on `n` inputs, one selection on `n+1` inputs and one selection
+on one input. It checks that each row-local operator's two-selection cost
+equals twice its padded control. It then replaces one padded pass with the
+single-row cost for embeddings, linear operations, normalization, products,
+activations and rotary operations. The head remains charged once per pass.
+This preserves actual batching splits in each control. Both complete
+attention walks, selection, validity and unclassified costs stay charged.
+The estimate excludes KV storage, state handling and any change to the
+attention schedule. It cannot establish execution admission or token rate.
+
 #### Reproduce the pinned quotes
 
 ```sh

@@ -129,6 +129,13 @@ fn source_description<'py>(py: Python<'py>, description: pllm_compiler::fss_deco
         census.set_item("fresh_material_bytes_per_holder", material / 2)?;
         census.set_item("fresh_material_bytes_both_holders_by_operator",
             operator_counts(py, transport.fresh_material_bytes_by_operator)?)?;
+        census.set_item("encoded_dcf_bytes_both_holders_by_operator",
+            operator_counts(py, transport.encoded_dcf_bytes_by_operator)?)?;
+        census.set_item("encoded_dcf_bytes_both_holders", transport.encoded_dcf_bytes_both_holders)?;
+        census.set_item("triple_bytes_both_holders", transport.triple_bytes_both_holders)?;
+        census.set_item("triple_bytes_both_holders_by_operator",
+            operator_counts(py, transport.triple_bytes_by_operator)?)?;
+        census.set_item("mask_and_auxiliary_bytes_both_holders", transport.mask_and_auxiliary_bytes_both_holders)?;
         census.set_item("triple_pairs", transport.triple_pairs)?;
         census.set_item("linear_floor_lanes", transport.linear_floor_lanes)?;
         census.set_item("records_per_holder", transport.records_per_holder)?;
@@ -138,6 +145,8 @@ fn source_description<'py>(py: Python<'py>, description: pllm_compiler::fss_deco
         census.set_item("peer_frames_per_holder_by_operator",
             operator_counts(py, transport.peer_frames_by_operator)?)?;
         census.set_item("peer_frame_bytes_both_holders", transport.peer_frame_bytes_both_holders)?;
+        census.set_item("peer_frame_bytes_both_holders_by_operator",
+            operator_counts(py, transport.peer_frame_bytes_by_operator)?)?;
         use pllm_runtime::fss_decoder::transport::CALLBACK_METADATA_BYTES_BOUND;
         census.set_item("callback_metadata_bytes_bound", CALLBACK_METADATA_BYTES_BOUND)?;
         let guard = transport.replay_guard_disk_bytes_per_holder(description.capacity);

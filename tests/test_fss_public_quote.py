@@ -4,6 +4,7 @@ from examples.benchmarks.client_light_width import SCHEDULES, config, encode
 from pllm.runtime.fss_public_quote import (
     FssSourceError,
     compare_generated_checked_energy,
+    compare_generated_kv_replay,
     describe_checked_energy_geometry,
     describe_generated_checked_energy,
 )
@@ -37,6 +38,56 @@ def test_width_two_reproduces_existing_single_selection_send_census():
         assert sum(material.values()) == census["fresh_material_bytes_both_holders"]
         assert sum(material.values()) == arm["resources"]["private_material_cumulative_bytes"]
         assert census["triple_pairs"] == expected_pairs
+        assert census["triple_bytes_both_holders"] == 48 * expected_pairs
+        keys = census["encoded_dcf_bytes_both_holders_by_operator"]
+        triples = census["triple_bytes_both_holders_by_operator"]
+        # One two-bit one-hot key and one u64 mask per holder.
+        assert keys["embedding"] == 2 * (24 + 26 * 2)
+        assert material["embedding"] - keys["embedding"] == 16
+        assert triples["embedding"] == keys["validity_mask"] == 0
+        assert triples["validity_mask"] == material["validity_mask"] == 48
+        assert all(keys[k] + triples[k] <= material[k] for k in material)
+        assert sum(keys.values()) == census["encoded_dcf_bytes_both_holders"]
+        assert sum(triples.values()) == census["triple_bytes_both_holders"]
+        assert sum(keys.values()) + sum(triples.values()) + census[
+            "mask_and_auxiliary_bytes_both_holders"
+        ] == sum(material.values())
+
+
+def test_kv_estimate_keeps_full_attention_and_charges_batched_sends():
+    result = compare_generated_kv_replay(encode(config(8)), input_rows=4, schedule="tensor-rms-v1")
+    replay = result["prefix_replay"]["floor_transport"]
+    estimate = result["resident_kv_full_attention_estimate"]
+    for counter in (
+        "fresh_material_bytes_both_holders", "encoded_dcf_bytes_both_holders",
+        "triple_bytes_both_holders", "peer_frame_bytes_both_holders", "peer_frames_per_holder",
+    ):
+        groups = estimate[counter + "_by_operator"]
+        assert sum(groups.values()) == estimate[counter] < replay[counter]
+        for op in ("scores", "scale", "softmax", "values", "argmax", "validity_mask"):
+            assert groups[op] == replay[counter + "_by_operator"][op]
+    sends = estimate["peer_frames_per_holder_by_operator"]
+    assert sends["embedding"] == 6
+    assert sends["norm"] == 111 + 90
+    assert sends["linear"] == 16
+    assert sends["validity_mask"] == 1
+    assert estimate["fresh_material_bytes_both_holders_by_operator"]["linear"] == 747_496 + 157_544
+
+
+def test_single_layer_quote_limit_is_opt_in_and_rejects_multiple_layers():
+    model = {**config(896, full=True), "num_hidden_layers": 1, "vocab_size": 3}
+    with pytest.raises(FssSourceError, match="exceeds 32 MiB"):
+        describe_generated_checked_energy(
+            encode(model), input_rows=1, selections=1, schedule="tensor-rms-v1",
+        )
+    with pytest.raises(FssSourceError, match="exactly one layer"):
+        compare_generated_kv_replay(
+            encode({**config(8), "num_hidden_layers": 2}), input_rows=4, schedule="tensor-rms-v1",
+        )
+    with pytest.raises(FssSourceError, match="exceeds 128 MiB"):
+        compare_generated_kv_replay(
+            encode({**model, "vocab_size": 151936}), input_rows=4, schedule="tensor-rms-v1",
+        )
 
 
 def test_width_896_batch_splits_and_projected_norm_delta():

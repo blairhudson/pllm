@@ -38,6 +38,11 @@ pub struct FloorTransportQuote {
     pub linear_floor_lanes: usize,
     pub fresh_material_bytes_both_holders: usize,
     pub fresh_material_bytes_by_operator: OperatorCounts,
+    pub encoded_dcf_bytes_by_operator: OperatorCounts,
+    pub encoded_dcf_bytes_both_holders: usize,
+    pub triple_bytes_both_holders: usize,
+    pub triple_bytes_by_operator: OperatorCounts,
+    pub mask_and_auxiliary_bytes_both_holders: usize,
     /// Each party has one share per triple pair. Do not sum across parties.
     pub triple_pairs: usize,
     pub records_per_holder: usize,
@@ -45,6 +50,7 @@ pub struct FloorTransportQuote {
     pub largest_packet_bytes_bound: usize,
     pub peer_frames_per_holder: usize,
     pub peer_frame_bytes_both_holders: usize,
+    pub peer_frame_bytes_by_operator: OperatorCounts,
     pub peer_frames_by_operator: OperatorCounts,
 }
 
@@ -96,8 +102,11 @@ impl FloorTransportQuote {
     ) -> Result<(), Error> {
         let resources = plan.resources();
         let mut next = *self;
+        let mut keys = 0;
         for pc in plan.material_steps() {
-            let packet = plan.step_transport_resources(pc)?.packet_bytes_bound;
+            let (transport, encoded) = plan.step_transport_and_key_bytes(pc)?;
+            keys = add(keys, mul(2, encoded)?)?;
+            let packet = transport.packet_bytes_bound;
             next.records_per_holder = add(next.records_per_holder, 1)?;
             next.packet_bytes_per_holder_bound = add(next.packet_bytes_per_holder_bound, packet)?;
             next.largest_packet_bytes_bound = next.largest_packet_bytes_bound.max(packet);
@@ -108,14 +117,23 @@ impl FloorTransportQuote {
         let frames = wave.map_or(resources.frames_per_party, |w| w.rounds);
         next.peer_frames_per_holder = add(next.peer_frames_per_holder, frames)?;
         next.peer_frames_by_operator.charge(code, frames)?;
-        next.peer_frame_bytes_both_holders = add(next.peer_frame_bytes_both_holders,
-            match wave {
-                Some(w) => mul(2, w.frame_bytes_per_party)?,
-                None => resources.frame_bytes_total,
-            })?;
+        let frame_bytes = match wave {
+            Some(w) => mul(2, w.frame_bytes_per_party)?,
+            None => resources.frame_bytes_total,
+        };
+        next.peer_frame_bytes_both_holders = add(next.peer_frame_bytes_both_holders, frame_bytes)?;
+        next.peer_frame_bytes_by_operator.charge(code, frame_bytes)?;
         next.fresh_material_bytes_both_holders = add(next.fresh_material_bytes_both_holders,
             resources.private_material_bytes_total)?;
         next.fresh_material_bytes_by_operator.charge(code, resources.private_material_bytes_total)?;
+        let triples = mul(resources.triples_per_party, composition::Plan::TRIPLE_PAIR_BYTES)?;
+        let residual = resources.private_material_bytes_total.checked_sub(add(keys, triples)?)
+            .ok_or(Error::Context)?;
+        next.encoded_dcf_bytes_by_operator.charge(code, keys)?;
+        next.encoded_dcf_bytes_both_holders = add(next.encoded_dcf_bytes_both_holders, keys)?;
+        next.triple_bytes_both_holders = add(next.triple_bytes_both_holders, triples)?;
+        next.triple_bytes_by_operator.charge(code, triples)?;
+        next.mask_and_auxiliary_bytes_both_holders = add(next.mask_and_auxiliary_bytes_both_holders, residual)?;
         next.triple_pairs = add(next.triple_pairs, resources.triples_per_party)?;
         *self = next;
         Ok(())

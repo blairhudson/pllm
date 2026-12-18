@@ -259,10 +259,25 @@ triple pairs in the parallel width-896 quote saves at most 18,927,040 bytes
 is 3.83% under its different numeric profile. Neither experiment measures
 dealer wire traffic or sustained token rate.
 
-Keep parallel indexing. Before integrating seeded delivery, price a complete
-protected layer with realistic MLP and attention geometry. Separate comparison
-keys, masks and triple bytes, and compare full-prefix recomputation with
-resident private KV. The 24-layer config passed geometry preflight; full
+### Full-width layer and resident KV
+
+The [generated layer comparison](../evidence/fusefss-sdk/layer/README.md)
+uses width 896, MLP width 4,864, 14 query heads, two KV heads and vocabulary
+three. For four inputs and two selections with parallel RMSNorm, comparison
+keys cost **1,414,215,152 of 1,470,268,304 fresh bytes** (96.2%). RMSNorm
+and linear operations together account for 73.5% of those key bytes.
+
+Replacing only the second pass's row-local replay with one new row projects
+**901,950,832 fresh bytes** (−38.7%) and **3,914 sends per holder** (−36.7%).
+Both full attention passes remain charged. At 100/40 Mbps, the SDK estimates
+180.39 s to serialize that material from one dealer and 16.15 s for duplex
+peer traffic, each in isolation. These are bandwidth estimates, not timings.
+
+Keep parallel indexing. Next compare alternative protected normalization
+and projection schedules against both byte budgets, including one-use
+preparation. Even free comparison keys would leave 7.12 s of dealer upload
+in the resident-KV estimate. A live private cache still needs state parity
+and lifecycle checks. The 24-layer config passed geometry preflight; full
 checked-energy pricing still requires source tensors and range proofs.
 
 ### Baseline decision: still open
