@@ -88,19 +88,35 @@ async def test_delivery_can_never_make_a_failed_packet_ready(fault):
         packet.prepare_offline()
 
 
-def _fixture(decisions):
-    plan, prompt = sustained_fixture(decisions=decisions, score_method="zero_square")
+def _fixture(decisions, *, fused=False):
+    plan, prompt = sustained_fixture(
+        decisions=decisions, score_method="fusion" if fused else "zero_square",
+        reciprocal_method="indexed" if fused else "lookup",
+    )
+    if fused:
+        plan = probe.reuse_prefix_attention(plan)
     stages = []
-    for floors, core in plan.schedule():
+    lookup_stages = []
+    for floors, core in plan.schedule(lookup_stages=lookup_stages):
         slots, carries = exact_probe_schedule(floors, "hybrid_tree")
         stages.append((slots, core, carries))
-    return plan, prompt, stages
+    return plan, prompt, stages, lookup_stages
+
+
+def test_fused_lookup_admission_checks_parent_operations_and_typed_schedule():
+    plan, _, stages, lookup_stages = _fixture(2, fused=True)
+    with pytest.raises(SharedMPCError, match="typed lookup"):
+        plan.schedule()
+    stages[0][1][lookup_stages[0][0].operation_id] = (1,)
+    with pytest.raises(SharedMPCError, match="colliding"):
+        probe.CycleLookups.bind(_GRAPH, lookup_stages, stages)
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("method", ["budgeted", "compact"])
+@pytest.mark.parametrize("method", ["budgeted", "compact", "adaptive", "fused"])
 async def test_refill_burns_both_records_when_second_delivery_fails(monkeypatch, method):
-    plan, prompt, stages = _fixture(2)
+    plan, prompt, stages, lookup_stages = _fixture(2, fused=method == "fused")
+    lookups = probe.CycleLookups.bind(_GRAPH, lookup_stages, stages) if any(lookup_stages) else None
     link = LinkConditions(latency_ms=0.5)
     stock = SharedCycleStock()
     issued_packets = []
@@ -119,7 +135,7 @@ async def test_refill_burns_both_records_when_second_delivery_fails(monkeypatch,
 
     monkeypatch.setattr(probe, "_deliver_packets", deliver)
     with pytest.raises(SharedMPCError, match="changed"):
-        await stock.refill(lambda: probe._prepare_row(link, plan, prompt, _GRAPH, stages, method, 0))
+        await stock.refill(lambda: probe._prepare_row(link, plan, prompt, _GRAPH, stages, method, 0, lookups))
     assert stock.phase is CyclePhase.EMPTY
     assert [packet.retained_body_bytes for packet in issued_packets] == [0, 0]
     for packet in issued_packets:
@@ -128,12 +144,14 @@ async def test_refill_burns_both_records_when_second_delivery_fails(monkeypatch,
 
 
 @pytest.mark.asyncio
-async def test_mid_response_failure_burns_remaining_material_and_closes_peer(monkeypatch):
-    plan, prompt, stages = _fixture(4)
-    expected = sustained_oracle(plan, prompt)
+@pytest.mark.parametrize("method", ["hybrid_tree", "fused"])
+async def test_mid_response_failure_burns_remaining_material_and_closes_peer(monkeypatch, method):
+    plan, prompt, stages, lookup_stages = _fixture(4, fused=method == "fused")
+    lookups = probe.CycleLookups.bind(_GRAPH, lookup_stages, stages) if any(lookup_stages) else None
+    expected = sustained_oracle(*sustained_fixture(decisions=4, score_method="zero_square"))
     link = LinkConditions(latency_ms=0.5)
     stock = SharedCycleStock()
-    await stock.refill(lambda: probe._prepare_row(link, plan, prompt, _GRAPH, stages, "hybrid_tree", 0))
+    await stock.refill(lambda: probe._prepare_row(link, plan, prompt, _GRAPH, stages, method, 0, lookups))
     run = probe.NetworkSustainedFeedback.run
     failed = []
     rows = []
@@ -141,6 +159,9 @@ async def test_mid_response_failure_burns_remaining_material_and_closes_peer(mon
     async def fail_second_step(self, prompt_share):
         if self.position == 2:
             assert self.party.preprocessing.remaining > 0
+            if lookups:
+                assert self.party.preprocessing.indexed.remaining > 0
+                assert self.party.preprocessing.fusion.remaining > 0
             failed.append(self)
             raise SharedMPCError("injected failure after first commit")
         return await run(self, prompt_share)
@@ -155,6 +176,9 @@ async def test_mid_response_failure_burns_remaining_material_and_closes_peer(mon
     assert len(failed) == 2
     for runner in failed:
         assert runner.party.preprocessing.remaining == 0
+        if lookups:
+            assert runner.party.preprocessing.indexed.remaining == 0
+            assert runner.party.preprocessing.fusion.remaining == 0
         assert runner.party.peer.state.status is SessionStatus.ABORTED
         assert runner.party.peer.socket.sock.fileno() == -1
         with pytest.raises(SharedMPCError, match="inactive"):
@@ -205,20 +229,24 @@ async def test_repeated_replenishment_moves_real_dealer_and_peer_bytes_with_exac
 @pytest.mark.asyncio
 async def test_compact_dealer_refill_preserves_prefixes_and_charges_all_key_types():
     report = await probe.run_shared_cycle_probe(
-        cycles=2, native_threads=0, rtt_ms=1, methods=("compact", "budgeted"), reuse_attention=True,
+        cycles=2, native_threads=0, rtt_ms=1, methods=("compact", "budgeted", "adaptive"), reuse_attention=True,
     )
-    compact, control = report["arms"]
+    compact, control, adaptive = report["arms"]
     assert report["reuse_attention"]
-    assert compact["status"] == control["status"] == "measured"
+    assert compact["status"] == control["status"] == adaptive["status"] == "measured"
     fill = compact["initial"]
     sessions = {fill["session_id"]}
-    for cycle, baseline in zip(compact["cycles"], control["cycles"], strict=True):
+    for cycle, baseline, tuned in zip(compact["cycles"], control["cycles"], adaptive["cycles"], strict=True):
         assert cycle["executed_session_id"] == fill["session_id"]
         assert cycle["execution"]["depleted_entries_by_party"] == [0, 0]
         step, = cycle["execution"]["steps"]
         reference, = baseline["execution"]["steps"]
-        assert step["tokens"] == reference["tokens"] == [0, 1]
-        assert step["kv_sha256_by_decision"] == reference["kv_sha256_by_decision"]
+        selected, = tuned["execution"]["steps"]
+        assert step["tokens"] == reference["tokens"] == selected["tokens"] == [0, 1]
+        assert step["kv_sha256_by_decision"] == reference["kv_sha256_by_decision"] == selected["kv_sha256_by_decision"]
+        assert selected["dependent_duplex_rounds"] < step["dependent_duplex_rounds"]
+        assert tuned["execution"]["depleted_entries_by_party"] == [0, 0]
+        assert tuned["replacement"]["keys_and_direct_tables_per_party"] <= 2 << 20
         assert step["compact_key_bytes_per_party"] > 0
         assert step["packed_point_key_bytes_per_party"] > 0
         assert step["direct_table_bytes_per_party"] > 0
@@ -235,3 +263,28 @@ async def test_compact_dealer_refill_preserves_prefixes_and_charges_all_key_type
     assert sum(t["tcp_stream_bytes"] for t in fill["dealer_delivery"]["transfers"]) < sum(
         t["tcp_stream_bytes"] for t in control["initial"]["dealer_delivery"]["transfers"]
     )
+
+
+@pytest.mark.asyncio
+async def test_delivered_lookup_records_match_oracle_and_charge_each_consumed_step():
+    report = await probe.run_shared_cycle_probe(
+        decisions=4, cycles=2, native_threads=0, rtt_ms=1,
+        methods=("indexed", "fused", "compact_fused"), reuse_attention=True,
+    )
+    reference = None
+    for arm in report["arms"]:
+        assert arm["status"] == "measured"
+        fill = arm["initial"]
+        for cycle in arm["cycles"]:
+            assert cycle["executed_session_id"] == fill["session_id"]
+            assert cycle["execution"]["depleted_entries_by_party"] == [0, 0]
+            steps = cycle["execution"]["steps"]
+            prefixes = [(step["tokens"], step["kv_sha256_by_decision"]) for step in steps]
+            if reference is None:
+                reference = prefixes
+            assert prefixes == reference
+            assert all(step["lookup_key_bytes_per_party"] > 0 for step in steps)
+            for field, total in (("masks", "floor_elements"), ("key_bytes", "keys_and_direct_tables_per_party"),
+                                 ("body_bytes", "material_body_bytes_per_party")):
+                assert sum(s["material_per_party"][field] for s in steps) == fill[total]
+            fill = cycle["replacement"]

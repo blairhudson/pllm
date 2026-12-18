@@ -39,15 +39,17 @@ class SustainedFeedbackPlan:
     def step_width(self) -> int:
         return 2 if self.lookahead else 1
 
-    def schedule(self):
+    def schedule(self, *, lookup_stages: list | None = None):
         """Ordered per-step floor and product schedules; preissue every step together."""
         stages = []
         for start in range(0, self.decisions, self.step_width):
             stop = start + self.step_width
             floors, products = [], {}
+            lookups = [] if lookup_stages is not None else None
             for index, layer in enumerate(self.feedback.layers):
                 shifts, pairs = layer.schedule(
                     f"layer{index}", start, stop, batch=self.step_width, shared_prefix=self.lookahead,
+                    lookups=lookups,
                 )
                 floors.extend(shifts)
                 products.update(pairs)
@@ -56,6 +58,8 @@ class SustainedFeedbackPlan:
             if self.lookahead:
                 products[f"commit.{stop}"] = (1, 1 + (self.feedback.selection_width - 1) // 2)
             stages.append((floors, products))
+            if lookup_stages is not None:
+                lookup_stages.append(tuple(lookups))
         return stages
 
 

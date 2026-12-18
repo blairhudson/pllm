@@ -4,7 +4,7 @@ import argparse
 import asyncio
 import json
 
-from pllm.metrics.shared_cycle_probe import run_shared_cycle_probe
+from pllm.metrics.shared_cycle_probe import CYCLE_METHODS, run_shared_cycle_probe
 
 
 def main() -> None:
@@ -13,7 +13,8 @@ def main() -> None:
     parser.add_argument("--decisions", type=int, default=2)
     parser.add_argument("--rtt-ms", type=int, default=30)
     parser.add_argument("--native-threads", type=int, default=4)
-    parser.add_argument("--method", action="append", choices=("budgeted", "hybrid_tree", "compact"))
+    parser.add_argument("--native-arithmetic", action="store_true")
+    parser.add_argument("--method", action="append", choices=CYCLE_METHODS)
     parser.add_argument("--reuse-attention", action="store_true")
     options = vars(parser.parse_args())
     methods = options.pop("method")

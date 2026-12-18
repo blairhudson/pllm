@@ -10,6 +10,7 @@ from .shared_carry import carry_tree_schedule
 from .shared_dpf import DpfReferenceError, pack_bit_shares, unpack_bit_shares
 from .shared_dpf_native import prepare_point_keys
 from .shared_indexed import IndexedLookup, IndexedPartyInventory
+from .shared_score_fusion import ScoreFusionInventory, ScoreFusionParty
 from .shared_mlp import SharedMLPWeights
 from .shared_mpc import (
     BeaverTripleShare,
@@ -50,6 +51,7 @@ class LocalPreprocessingInventory(PreprocessingSource):
         self._cancelled = False
         self.exact_admission: ExactSessionAdmission | None = None
         self.indexed: IndexedPartyInventory | None = None
+        self.fusion: ScoreFusionInventory | None = None
         self._tree_slots: set[str] = set()
 
     def _bind_indexed(self, indexed: IndexedPartyInventory) -> None:
@@ -62,6 +64,17 @@ class LocalPreprocessingInventory(PreprocessingSource):
             raise SharedMPCError("indexed lookup material does not match party admission")
         self.capacity += indexed.remaining
         self.indexed = indexed
+
+    def _bind_fusion(self, fusion: ScoreFusionInventory) -> None:
+        admission = self.exact_admission
+        if (
+            self._cancelled or self.fusion is not None or admission is None
+            or (fusion.session_id, fusion.party) != (self.session_id, self.party)
+            or (fusion.graph_digest, fusion.schedule_digest) != (admission.graph_digest, admission.schedule_digest)
+        ):
+            raise SharedMPCError("score fusion material does not match party admission")
+        self.capacity += fusion.remaining
+        self.fusion = fusion
 
     def add_triple(self, operation_id: str, triple: BeaverTripleShare) -> None:
         self._require_space(operation_id)
@@ -237,6 +250,8 @@ class LocalPreprocessingInventory(PreprocessingSource):
                 raise SharedMPCError("exact truncation comparison material is incomplete")
 
     def cancel(self) -> None:
+        if self.fusion is not None:
+            self.fusion.cancel()
         if self.indexed is not None:
             self.indexed.cancel()
         self._triples.clear()
@@ -252,7 +267,8 @@ class LocalPreprocessingInventory(PreprocessingSource):
     @property
     def remaining(self) -> int:
         indexed = self.indexed.remaining if self.indexed is not None else 0
-        return len(self._triples) + len(self._masks) + len(self._exact_masks) + len(self._fss_masks) + indexed
+        fused = self.fusion.remaining if self.fusion is not None else 0
+        return len(self._triples) + len(self._masks) + len(self._exact_masks) + len(self._fss_masks) + indexed + fused
 
     def _require_space(self, operation_id: str) -> None:
         if self._cancelled:
@@ -318,6 +334,10 @@ class SharedComputeParty:
         self.preprocessing = preprocessing
         self.max_opening_elements = max_opening_elements
         self.truncation_method = truncation
+        fusion = getattr(preprocessing, "fusion", None)
+        self.score_fusion = None if fusion is None else ScoreFusionParty(
+            runtime, peer, fusion, max_opening_elements=max_opening_elements,
+        )
 
     def check_indexed_lookup(self, slot: IndexedLookup) -> IndexedPartyInventory:
         runtime, peer = self.runtime, self.peer

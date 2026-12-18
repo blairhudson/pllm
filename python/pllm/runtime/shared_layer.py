@@ -90,7 +90,8 @@ class SharedLayerPlan:
         _, _, residual, normalized = self.bounds
         return residual + SharedMLPBounds.for_weights(self.mlp, normalized, self.attention.scale).output
 
-    def schedule(self, prefix: str, start: int, stop: int, *, batch: int = 1, shared_prefix: bool = False):
+    def schedule(self, prefix: str, start: int, stop: int, *, batch: int = 1, shared_prefix: bool = False,
+                 lookups: list | None = None):
         """Ordered floor slots and independent multiplication shapes for one step."""
         if (not prefix or type(start) is not int or type(stop) is not int
                 or not 0 <= start < stop <= self.capacity or type(batch) is not int or batch < 1):
@@ -123,7 +124,11 @@ class SharedLayerPlan:
             prefix, batch=batch, query_tokens=stop - start, key_tokens=stop, hidden_bound=normalized,
             reuse_attention=shared_prefix and self.reuse_attention,
         ):
-            if op.shift:
+            if op.indexed is not None or op.fusion is not None:
+                if lookups is None:
+                    raise SharedMPCError("attention requires a typed lookup schedule")
+                lookups.append(op.indexed if op.indexed is not None else op.fusion)
+            elif op.shift:
                 dims = op.shape
                 if shared_prefix and op.operation_id == f"{base}.qkv.truncate":
                     dims = (*rows, dims[-1])

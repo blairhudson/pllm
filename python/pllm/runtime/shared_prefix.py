@@ -32,6 +32,7 @@ class NetworkSharedPrefixAttention:
             party.runtime.session_id, party.runtime.party, maximum_tokens,
         )
         self._kv_bound = 0
+        self._kv_hidden_bound = 0
         self._busy = False
 
     def _require_active(self) -> None:
@@ -90,6 +91,7 @@ class NetworkSharedPrefixAttention:
     def _clear(self) -> None:
         self._pending = None
         self._kv_bound = 0
+        self._kv_hidden_bound = 0
         if self._cache is not None:
             self._cache.invalidate()
 
@@ -139,11 +141,13 @@ class NetworkSharedPrefixAttention:
             self._cache.tensors() if self._cache is not None and position else (None, None)
         )
         kv_bound = max(self._kv_bound, bound)
+        kv_hidden_bound = max(self._kv_hidden_bound, hidden_bound)
         attention = NetworkSharedAttention(
             self.party, scale=plan.scale, prefix=f"{base}.attention",
             probability_scale=plan.probability_scale, reciprocal_iterations=plan.reciprocal_iterations,
             key_tile_size=plan.key_tile_size, reduced_rounds=plan.reduced_rounds,
             reciprocal_method=plan.reciprocal_method, score_method=plan.score_method,
+            fused_raw_bound=plan.fused_raw_bound(hidden_bound, kv_hidden_bound) if plan.score_method == "fusion" else None,
         )
         if self.reuse_attention:
             layout = PrefixAttentionRows(position + 2)
@@ -166,5 +170,6 @@ class NetworkSharedPrefixAttention:
             output = _local_tensor(output, output.tensor_id, compact)
         self._require_active()
         self._kv_bound = kv_bound
+        self._kv_hidden_bound = kv_hidden_bound
         self._pending = key, value
         return output

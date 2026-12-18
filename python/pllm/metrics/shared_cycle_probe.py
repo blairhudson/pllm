@@ -17,9 +17,10 @@ from pllm.deployment.network import LinkConditions, integer
 from pllm.deployment.wan import BENCHMARK_WAN
 from pllm.runtime.shared_compact_prep import CompactPreparationDealer, CompactPrepFormat
 from pllm.runtime.shared_cycle import CyclePhase, SharedCycleStock
-from pllm.runtime.shared_cycle_wide import packetize_wide_preparation
+from pllm.runtime.shared_cycle_wide import CycleLookups, packetize_wide_preparation
 from pllm.runtime.shared_dpf_native import native_point_preparation
 from pllm.runtime.shared_mpc import ReferenceDealer, SharedMPCError, reconstruct
+from pllm.runtime.shared_native_arithmetic import NativeArithmeticExecutor
 from pllm.runtime.shared_norm_probe import exact_probe_schedule, party_truncation
 from pllm.runtime.shared_session import SessionStatus, SharedSessionCommitment
 from pllm.runtime.shared_sustained import NetworkSustainedFeedback
@@ -32,7 +33,7 @@ from .wan import _check_native_sample
 from .wan_exchange import PacedPeerSocket, paced_tcp_pairs
 
 _DEFAULT_METHODS = ("budgeted", "hybrid_tree")
-_METHODS = (*_DEFAULT_METHODS, "compact")
+CYCLE_METHODS = (*_DEFAULT_METHODS, "compact", "adaptive", "indexed", "fused", "compact_fused")
 _PEER_ROLES = ("anchor", "worker")
 _DELIVERY_ROLES = ("party-0", "party-1")
 
@@ -103,12 +104,15 @@ def _stock_packets(digest, stages):
     return admission, packets, steps, admission.per_party_material_body_bytes + core_bytes
 
 
-def _wide_packets(digest, stages, *, compact=False):
+def _wide_packets(digest, stages, *, method, lookups=None):
+    opened, keys, body = lookups.residual if lookups else (16_384, 2 << 20, 8 << 20)
     issued = prepare_wide_steps(
-        uuid4().hex, digest, [(slots, core) for slots, core, _ in stages],
-        direct_comparisons=not compact, compact_comparisons=compact, for_delivery=True,
+        uuid4().hex, lookups.graph_digest if lookups else digest, [(slots, core) for slots, core, _ in stages],
+        direct_comparisons=method == "budgeted", compact_comparisons=method in ("compact", "compact_fused"),
+        adaptive_comparisons=method in ("adaptive", "indexed", "fused"), for_delivery=True,
+        opened_element_budget=opened, max_key_bytes_per_party=keys, max_material_body_bytes_per_party=body,
     )
-    packets = packetize_wide_preparation(issued)
+    packets = packetize_wide_preparation(issued, lookups=lookups)
     steps = [
         dict(
             inventory_entries=step.entries, dependent_duplex_rounds=step.rounds,
@@ -119,10 +123,21 @@ def _wide_packets(digest, stages, *, compact=False):
         )
         for step in issued.steps
     ]
-    return issued.admission, packets, steps, issued.admission.per_party_material_body_bytes
+    material = issued.admission.per_party_material_body_bytes
+    if lookups:
+        material += lookups.body_bytes
+        for step, slots in zip(steps, lookups.stages, strict=True):
+            step["inventory_entries"] += len(slots)
+            step["dependent_duplex_rounds"] += len(slots)
+            step["lookup_key_bytes_per_party"] = sum(s.key_bytes for s in slots)
+            ledger = step["material_per_party"]
+            ledger["masks"] += sum(s.elements for s in slots)
+            ledger["key_bytes"] += step["lookup_key_bytes_per_party"]
+            ledger["body_bytes"] += sum(s.body_bytes for s in slots)
+    return issued.admission, packets, steps, material
 
 
-async def _prepare_row(link, plan, prompt, digest, stages, method, native_threads):
+async def _prepare_row(link, plan, prompt, digest, stages, method, native_threads, lookups=None):
     began = perf_counter()
     packets, inventories = (), []
     try:
@@ -131,7 +146,7 @@ async def _prepare_row(link, plan, prompt, digest, stages, method, native_thread
                 if method == "hybrid_tree":
                     issued_row = _stock_packets(digest, stages)
                 else:
-                    issued_row = _wide_packets(digest, stages, compact=method == "compact")
+                    issued_row = _wide_packets(digest, stages, method=method, lookups=lookups)
                 admission, packets, steps, material_bytes = issued_row
             except SharedMPCError as exc:
                 raise _CyclePreparationRefused(str(exc)) from exc
@@ -158,7 +173,7 @@ async def _prepare_row(link, plan, prompt, digest, stages, method, native_thread
         rounds = sum(step["dependent_duplex_rounds"] for step in steps)
         fingerprints = tuple(hashlib.sha256(role.encode()).hexdigest() for role in _PEER_ROLES)
         commitment = SharedSessionCommitment(
-            admission.session_id, "shared-cycle-probe", digest, digest, digest, fingerprints, rounds,
+            admission.session_id, "shared-cycle-probe", digest, admission.graph_digest, digest, fingerprints, rounds,
             admission.schedule_digest,
         )
         prompt_shares = ReferenceDealer(admission.session_id).split(
@@ -171,7 +186,9 @@ async def _prepare_row(link, plan, prompt, digest, stages, method, native_thread
         return prepared, dict(
             session_id=admission.session_id, dealer_issue_and_encode_seconds=issued - began,
             dealer_delivery=delivery, holder_expansion_seconds=expanded - started, holders=ready,
-            material_body_bytes_per_party=material_bytes, keys_and_direct_tables_per_party=admission.per_party_key_bytes,
+            material_body_bytes_per_party=material_bytes,
+            keys_and_direct_tables_per_party=admission.per_party_key_bytes + (lookups.key_bytes if lookups else 0),
+            floor_elements=sum(step["material_per_party"]["masks"] for step in steps),
             ready_entries_per_party=entries, seconds=perf_counter() - began,
         )
     except BaseException:
@@ -227,15 +244,16 @@ async def _measure_cycles(link, plan, prompt, expected, method, native_threads, 
         ["shared-cycle.v1", asdict(plan), method], sort_keys=True, default=np.ndarray.tolist,
     )
     digest = hashlib.sha256(graph.encode()).hexdigest()
-    stages = []
-    for floors, core in plan.schedule():
+    stages, lookup_stages = [], []
+    for floors, core in plan.schedule(lookup_stages=lookup_stages):
         slots, carries = exact_probe_schedule(floors, "hybrid_tree")
         stages.append((slots, core, carries))
+    lookups = CycleLookups.bind(digest, lookup_stages, stages) if any(lookup_stages) else None
     stock = SharedCycleStock()
 
     async def fill():
         return await stock.refill(
-            lambda: _prepare_row(link, plan, prompt, digest, stages, method, native_threads),
+            lambda: _prepare_row(link, plan, prompt, digest, stages, method, native_threads, lookups),
         )
 
     cycles = []
@@ -285,23 +303,35 @@ async def _measure_cycles(link, plan, prompt, expected, method, native_threads, 
 async def run_shared_cycle_probe(
     *, cycles: int = 3, decisions: int = 2, rtt_ms: int = 30, native_threads: int = 4,
     methods: tuple[str, ...] = _DEFAULT_METHODS, reuse_attention: bool = False,
+    native_arithmetic: bool = False,
 ) -> dict:
     """Run matched arms with repeated execute → retire → refill barriers."""
     integer(cycles, "cycles", minimum=2, maximum=16)
     integer(decisions, "decisions", minimum=2, maximum=64)
     integer(rtt_ms, "rtt_ms", minimum=1, maximum=100)
     integer(native_threads, "native_threads", minimum=0, maximum=8)
-    if not methods or len(set(methods)) != len(methods) or any(m not in _METHODS for m in methods):
+    if not methods or len(set(methods)) != len(methods) or any(m not in CYCLE_METHODS for m in methods):
         raise ValueError("choose unique supported shared cycle methods")
-    if type(reuse_attention) is not bool:
-        raise ValueError("reuse_attention must be Boolean")
+    if type(reuse_attention) is not bool or type(native_arithmetic) is not bool:
+        raise ValueError("reuse_attention and native_arithmetic must be Boolean")
+    if not reuse_attention and any(m in ("fused", "compact_fused") for m in methods):
+        raise ValueError("fused score methods require reuse_attention")
+    if native_arithmetic and not native_threads:
+        raise ValueError("native arithmetic requires native threads")
     plan, prompt = sustained_fixture(decisions=decisions, score_method="zero_square")
-    if reuse_attention:
-        plan = reuse_prefix_attention(plan)
     expected = sustained_oracle(plan, prompt)
     link = LinkConditions(latency_ms=rtt_ms / 2)
-    arms = [await _measure_cycles(link, plan, prompt, expected, method, native_threads, cycles)
-            for method in methods]
+    executor = NativeArithmeticExecutor(threads=native_threads) if native_arithmetic else None
+    arms = []
+    with executor.activate() if executor else nullcontext():
+        for method in methods:
+            plan, prompt = sustained_fixture(
+                decisions=decisions, score_method="fusion" if method in ("fused", "compact_fused") else "zero_square",
+                reciprocal_method="indexed" if method in ("indexed", "fused", "compact_fused") else "lookup",
+            )
+            if reuse_attention:
+                plan = reuse_prefix_attention(plan)
+            arms.append(await _measure_cycles(link, plan, prompt, expected, method, native_threads, cycles))
     issued_sessions = [
         fill["session_id"]
         for arm in arms if arm["status"] == "measured"
@@ -312,6 +342,7 @@ async def run_shared_cycle_probe(
     return dict(
         schema="pllm.shared_cycle_probe.v1", conditions=BENCHMARK_WAN.to_spec(), rtt_ms=rtt_ms,
         native_threads=native_threads, decisions_per_response=decisions, cycles_per_arm=cycles,
-        scope="generated two-layer width-four zero-square/lookup binary feedback; dealer and peer paced TCP",
+        native_arithmetic=native_arithmetic,
+        scope="generated two-layer width-four binary feedback; dealer and peer paced TCP",
         reuse_attention=reuse_attention, arms=arms,
     )

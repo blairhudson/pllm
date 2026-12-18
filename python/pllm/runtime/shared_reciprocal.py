@@ -5,13 +5,15 @@ from __future__ import annotations
 from dataclasses import dataclass
 from itertools import pairwise
 from math import prod
-from typing import Iterator
+from typing import TYPE_CHECKING, Iterator
 
 import numpy as np
 
 from .shared_indexed import IndexedLookup, IndexedTableRow
 from .shared_mpc import SharedMPCError, SharedTensor, _bounded_elements, ring_opening_payload_bytes
-from .shared_party import SharedComputeParty
+
+if TYPE_CHECKING:
+    from .shared_party import SharedComputeParty
 
 
 _MAX_SHIFT = 10

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+from dataclasses import dataclass
 from math import prod
 
 import numpy as np
@@ -33,7 +34,11 @@ from .shared_compact_prep import (
     _record_cursor,
     _word_bytes,
 )
+from .shared_indexed import IndexedLookup, IndexedLookupSchedule, IndexedPartyInventory, _IndexedShare, issue_indexed_slot
 from .shared_mpc import BeaverTripleShare, ExactSessionAdmission, FssTruncationMaskShare, SharedMPCError
+from .shared_score_fusion import (
+    ScoreFloorFusion, ScoreFusionDealer, ScoreFusionInventory, ScoreFusionSchedule, _SlotMaterial,
+)
 from .shared_wide import (
     WIDE_TRUNCATION_METHOD,
     WidePreprocessingInventory,
@@ -49,11 +54,119 @@ from .shared_wide import (
 _DENSE_PACKED = CompactPrepFormat(packed_controls=True)
 
 
+@dataclass(frozen=True, slots=True)
+class CycleLookups:
+    """Bind the two optional lookup schedules before allocating wide material."""
+
+    graph_digest: str
+    stages: tuple[tuple[IndexedLookup | ScoreFloorFusion, ...], ...]
+    indexed: IndexedLookupSchedule | None
+    fusion: ScoreFusionSchedule | None
+    residual: tuple[int, int, int]
+
+    @classmethod
+    def bind(cls, digest, stages, wide_stages):
+        indexed = tuple(tuple(s for s in step if isinstance(s, IndexedLookup)) for step in stages)
+        fused = tuple(tuple(s for s in step if isinstance(s, ScoreFloorFusion)) for step in stages)
+        names = [s.operation_id for step in stages for s in step]
+        occupied = set()
+        for slots, core, carries in wide_stages:
+            occupied.update(core)
+            occupied.update(carries)
+            for slot in slots:
+                name = slot.operation_id
+                occupied.update((name, f"{name}.bit", f"{name}.wide.bits", f"{name}.wide.compose"))
+        if (len(stages) != len(wide_stages) or len(names) != sum(map(len, indexed + fused))
+                or len(names) != len(set(names)) or occupied.intersection(names)):
+            raise SharedMPCError("invalid or colliding cycle lookup slots")
+        limits = (16_384, 2 << 20, 8 << 20)
+        fusion = index = None
+        if any(fused):
+            fusion = ScoreFusionSchedule(digest, fused)
+            digest, limits = fusion.graph_digest, fusion.residual_budget()
+        if any(indexed):
+            index = IndexedLookupSchedule(digest, indexed)
+            digest = index.graph_digest
+            limits = index.residual_budget(opened_elements=limits[0], key_bytes=limits[1], body_bytes=limits[2])
+        return cls(digest, tuple(stages), index, fusion, limits)
+
+    @property
+    def body_bytes(self):
+        return (8 << 20) - self.residual[2]
+
+    @property
+    def key_bytes(self):
+        return (2 << 20) - self.residual[1]
+
+    def encode(self, admission):
+        if (admission.graph_digest != self.graph_digest
+                or admission.total_opened_elements > self.residual[0]
+                or admission.per_party_key_bytes > self.residual[1]
+                or admission.per_party_material_body_bytes > self.residual[2]):
+            raise SharedMPCError("cycle lookup commitment or residual budget mismatch")
+        bodies = bytearray(), bytearray()
+        indexed = fusion = ()
+        try:
+            if self.indexed:
+                indexed = tuple(IndexedPartyInventory(admission, i, self.indexed) for i in (0, 1))
+                for stage in self.indexed.stages:
+                    for slot in stage:
+                        issue_indexed_slot(slot, indexed)
+                for holder, body in zip(indexed, bodies, strict=True):
+                    holder.seal()
+                    for stage in self.indexed.stages:
+                        for slot in stage:
+                            share = holder.take(slot)
+                            for array in (share.shift, *share.tables):
+                                body.extend(_word_bytes(array))
+            if self.fusion:
+                fusion = ScoreFusionDealer(
+                    self.fusion, admission.session_id, parent_admission=admission, indexed_schedule=self.indexed,
+                ).issue()
+                for holder, body in zip(fusion, bodies, strict=True):
+                    for slot in self.fusion.slots:
+                        share = holder._take(slot)
+                        body.extend(share.shift.astype("<u2", copy=False).tobytes())
+                        body.extend(share.keys)
+            if any(len(body) != self.body_bytes for body in bodies):
+                raise SharedMPCError("cycle lookup record differs from admission")
+            return bodies
+        finally:
+            for holder in (*indexed, *fusion):
+                holder.cancel()
+
+    def expand(self, cursor, inventory):
+        admission, party = inventory.wide_admission, inventory.party
+        if self.indexed:
+            indexed = IndexedPartyInventory(admission, party, self.indexed)
+            for stage in self.indexed.stages:
+                for slot in stage:
+                    shift = _read_words(cursor, slot.shape)
+                    tables = tuple(_read_words(cursor, (*slot.shape[:2], row.domain)) for row in slot.rows)
+                    for array in (shift, *tables):
+                        array.flags.writeable = False
+                    indexed._shares[slot.operation_id] = _IndexedShare(shift, tables)
+            indexed.seal()
+            inventory._bind_indexed(indexed)
+        if self.fusion:
+            fusion = ScoreFusionInventory(
+                admission.session_id, admission.graph_digest, admission.schedule_digest, party,
+            )
+            for slot in self.fusion.slots:
+                shift = np.frombuffer(cursor.take(2 * slot.elements), dtype="<u2").copy().reshape(slot.active_shape)
+                shift.flags.writeable = False
+                fusion._material[slot.operation_id] = _SlotMaterial(
+                    slot.fingerprint, shift, cursor.take(slot.key_bytes).tobytes(),
+                )
+            inventory._bind_fusion(fusion)
+
+
 class _WideCyclePacket(CompactPrepPacket):
-    def __init__(self, layout, party, payload, sizes, stock, budget):
+    def __init__(self, layout, party, payload, sizes, stock, budget, lookups):
         super().__init__(layout, party, _DENSE_PACKED, _record(layout, party, _DENSE_PACKED, payload), sizes)
         self._stock: ExactSessionAdmission = stock
         self._budget: int = budget
+        self._lookups = lookups
 
     def _expand_record(self, record: bytes) -> tuple[WidePreprocessingInventory, ReadyPrepBytes]:
         layout, party = self._layout, self._party
@@ -145,9 +258,15 @@ class _WideCyclePacket(CompactPrepPacket):
             for name, shape in layout.triples:
                 a, b, c = (words(shape) for _ in range(3))
                 inventory.add_triple(name, BeaverTripleShare(admission.session_id, name, party, a, b, c))
-            if cursor.remaining or arrays + key_bytes != admission.per_party_material_body_bytes:
+            if arrays + key_bytes != admission.per_party_material_body_bytes:
                 raise SharedMPCError("wide preparation record differs from admitted material ledger")
             inventory._bind_wide(self._stock)
+            if self._lookups:
+                self._lookups.expand(cursor, inventory)
+                arrays += self._lookups.body_bytes - self._lookups.key_bytes
+                key_bytes += self._lookups.key_bytes
+            if cursor.remaining:
+                raise SharedMPCError("unexpected trailing wide preparation material")
             return inventory, ReadyPrepBytes(arrays, key_bytes - discarded, prefixes)
         except BaseException:
             inventory.cancel()
@@ -156,6 +275,7 @@ class _WideCyclePacket(CompactPrepPacket):
 
 def _encode_holder(
     layout: _Layout, inventory: WidePreprocessingInventory, opened_element_budget: int,
+    lookups: CycleLookups | None, extra: bytes | bytearray,
 ) -> CompactPrepPacket:
     payload = bytearray()
     roots = corrections = 0
@@ -195,14 +315,17 @@ def _encode_holder(
         triple = inventory._triples[name]
         for array in (triple.a, triple.b, triple.c):
             payload.extend(_word_bytes(array))
+    payload.extend(extra)
     sizes = CompactPrepBytes(
         _HEADER.size + _DIGEST_BYTES, 0, 0, len(payload) - roots - corrections, roots, corrections,
     )
     return _WideCyclePacket(layout, inventory.party, payload, sizes, inventory.exact_admission,
-                            opened_element_budget)
+                            opened_element_budget, lookups)
 
 
-def packetize_wide_preparation(issued: WideSessionPreparation) -> tuple[CompactPrepPacket, CompactPrepPacket]:
+def packetize_wide_preparation(
+    issued: WideSessionPreparation, *, lookups: CycleLookups | None = None,
+) -> tuple[CompactPrepPacket, CompactPrepPacket]:
     """Move admitted dealer output into role-bound dense/packed wire records.
 
     Existing wide issuance builds ready dealer-local inventories. Pack their
@@ -220,8 +343,10 @@ def packetize_wide_preparation(issued: WideSessionPreparation) -> tuple[CompactP
             b"pllm/shared-cycle-wide/v1\x00" + bytes.fromhex(issued.admission.schedule_digest),
         ).digest()
         layout = _Layout(issued.admission, triples, binding)
+        extra = lookups.encode(issued.admission) if lookups else (b"", b"")
         for inventory in (left, right):
-            packets.append(_encode_holder(layout, inventory, issued.dealer.opened_element_budget))
+            packets.append(_encode_holder(layout, inventory, issued.dealer.opened_element_budget,
+                                          lookups, extra[inventory.party]))
         return packets[0], packets[1]
     except BaseException:
         for packet in packets:

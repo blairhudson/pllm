@@ -10,6 +10,7 @@ from .shared_mpc import PublicQuantizedMatrix, SharedMPCError, SharedTensor, _bo
 from .shared_party import SharedComputeParty
 from .shared_reciprocal import ReciprocalLookup, build_indexed_reciprocal, check_signed_gap
 from .shared_score_lookup import ScoreLookup
+from .shared_score_fusion import ScoreFloorFusion, projected_score_raw_bound
 from .shared_session import SessionStatus
 
 
@@ -115,7 +116,7 @@ _SCORE_LOOKUPS = ("raw", "after_first_floor")
 
 
 def _validate_score_method(method: str) -> None:
-    if method not in ("standard", "zero_square", *_SCORE_LOOKUPS):
+    if method not in ("standard", "zero_square", "fusion", *_SCORE_LOOKUPS):
         raise ValueError("attention score method is unsupported")
 
 
@@ -223,6 +224,7 @@ class NetworkSharedAttention:
         reduced_rounds: bool = False,
         reciprocal_method: str = "newton",
         score_method: str = "standard",
+        fused_raw_bound: int | None = None,
     ) -> None:
         if scale < 2 or scale & (scale - 1):
             raise ValueError("attention scale must be a power of two of at least two")
@@ -253,6 +255,7 @@ class NetworkSharedAttention:
         self.reduced_rounds = reduced_rounds
         self.reciprocal_method = reciprocal_method
         self.score_method = score_method
+        self.fused_raw_bound = fused_raw_bound
 
     @staticmethod
     def _causal_mask(query_tokens: int, key_tokens: int) -> np.ndarray:
@@ -299,7 +302,7 @@ class NetworkSharedAttention:
         kv_heads = key.shape[1]
         if heads % kv_heads:
             raise SharedMPCError("query heads must be divisible by KV heads")
-        zero_square = self.score_method == "zero_square"
+        zero_square = self.score_method in ("zero_square", "fusion")
         if (self.score_method != "standard" or self.reciprocal_method != "newton") and any(
             type(bound) is not int for bound in (query_bound, key_bound, value_bound)
         ):
@@ -308,6 +311,15 @@ class NetworkSharedAttention:
         bounds = _ScoreBounds.build(self.scale, width, query_bound, key_bound)
         if zero_square:
             bounds.require_zero_square(self.scale)
+        fusion = None
+        if self.score_method == "fusion":
+            if prefix_rows is None or self.party.score_fusion is None or self.fused_raw_bound is None:
+                raise SharedMPCError("score fusion requires admitted reused prefix rows")
+            fusion = ScoreFloorFusion(
+                f"{self.prefix}.score_fusion", (batch, heads, query_tokens, key_tokens),
+                self.scale, bounds.coefficient, self.fused_raw_bound, reuse_rows=True,
+            )
+            self.party.score_fusion.check(fusion)
         score_table = None
         if self.score_method in _SCORE_LOOKUPS:
             score_table = _score_lookup(
@@ -357,7 +369,9 @@ class NetworkSharedAttention:
             np.concatenate([chunk.values for chunk in score_chunks], axis=-1),
         )
         active = None if prefix_rows is None else prefix_rows.active()
-        if score_table is None:
+        if fusion is not None:
+            exponential = await self.party.score_fusion.evaluate(fusion, scores)
+        elif score_table is None:
             exponential = await self._polynomial(scores, bounds, bits, active=active)
         elif active is None:
             exponential = await score_table.evaluate(self.party, scores, prefix=self.prefix)
@@ -565,8 +579,9 @@ class NetworkSharedAttention:
 class SharedAttentionOperation:
     operation_id: str
     shape: tuple[int, ...]
-    shift: int = 0  # Zero without an indexed table means a Beaver multiplication.
+    shift: int = 0  # Zero without a lookup means a Beaver multiplication.
     indexed: IndexedLookup | None = None
+    fusion: ScoreFloorFusion | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -603,6 +618,12 @@ class SharedKVAttentionPlan:
         _validate_reciprocal_method(self.reciprocal_method, self.reciprocal_iterations)
         _validate_score_method(self.score_method)
 
+    def fused_raw_bound(self, hidden_bound: int, kv_hidden_bound: int) -> int:
+        return projected_score_raw_bound(
+            self.projection, query_heads=self.query_heads, kv_heads=self.kv_heads, width=self.width,
+            query_hidden_bound=hidden_bound, key_hidden_bound=kv_hidden_bound,
+        )
+
     def operations(
         self, prefix: str, *, batch: int, query_tokens: int, key_tokens: int,
         hidden_bound: int | None = None, kv_hidden_bound: int | None = None,
@@ -628,7 +649,7 @@ class SharedKVAttentionPlan:
         bits, probability_bits = self.scale.bit_length() - 1, self.probability_scale.bit_length() - 1
         projection_bits = self.projection.scale.bit_length() - 1
         lookup = None
-        zero_square = self.score_method == "zero_square"
+        zero_square = self.score_method in ("zero_square", "fusion")
         if self.score_method != "standard" or self.reciprocal_method != "newton":
             if kv_hidden_bound is None:
                 kv_hidden_bound = hidden_bound
@@ -668,7 +689,15 @@ class SharedKVAttentionPlan:
         )
         for index, tile in enumerate(tiles):
             append(f"qk.{index}", tile)
-        if self.score_method in _SCORE_LOOKUPS:
+        if self.score_method == "fusion":
+            if not reuse_attention:
+                raise SharedMPCError("score fusion requires reused prefix rows")
+            slot = ScoreFloorFusion(
+                f"{base}.attention.score_fusion", score, self.scale, bounds.coefficient,
+                self.fused_raw_bound(hidden_bound, kv_hidden_bound), reuse_rows=True,
+            )
+            operations.append(SharedAttentionOperation(slot.operation_id, score, fusion=slot))
+        elif self.score_method in _SCORE_LOOKUPS:
             table = _score_lookup(score, self.scale, bounds, self.score_method, prefix_rows)
             operations.extend(SharedAttentionOperation(*slot) for slot in table.exact_truncation_schedule(
                 prefix=f"{base}.attention",

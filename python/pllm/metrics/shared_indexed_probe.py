@@ -37,28 +37,12 @@ def _fixture(decisions: int, method: str):
 
 
 def indexed_sustained_schedule(plan: SustainedFeedbackPlan):
-    """Extract typed slots from the attention schedule and separate them from products.
-
-    The legacy layer schedule returns only floors and products. Until it exposes
-    a third operation type, it carries the indexed operation ID as a placeholder.
-    """
+    """Extract typed slots separately from floor and product schedules."""
     stages, indexed = [], []
-    for step, (floors, core) in enumerate(plan.schedule(), 1):
-        stop = step * plan.step_width
-        tables = tuple(
-            op.indexed
-            for i, layer in enumerate(plan.feedback.layers)
-            for op in layer.attention.operations(
-                f"layer{i}", batch=plan.step_width, query_tokens=plan.step_width, key_tokens=stop,
-                hidden_bound=layer.bounds[0], reuse_attention=plan.lookahead and layer.reuse_attention,
-            )
-            if op.indexed is not None
-        )
+    for floors, core in plan.schedule(lookup_stages=indexed):
         slots, carries = exact_probe_schedule(floors, "hybrid_tree")
-        for table in tables:
-            if core.pop(table.operation_id, None) != table.shape:
-                raise SharedMPCError("indexed slot differs from layer schedule")
-            if table.operation_id in carries or any(
+        for table in indexed[len(stages)]:
+            if table.operation_id in core or table.operation_id in carries or any(
                 table.operation_id in (
                     slot.operation_id, f"{slot.operation_id}.bit",
                     f"{slot.operation_id}.wide.bits", f"{slot.operation_id}.wide.compose",
@@ -66,7 +50,6 @@ def indexed_sustained_schedule(plan: SustainedFeedbackPlan):
             ):
                 raise SharedMPCError("indexed slot collides with a floor or carry operation")
         stages.append((slots, core))
-        indexed.append(tables)
     graph = json.dumps(["sustained-feedback.v1", asdict(plan), "compact"],
                        sort_keys=True, default=np.ndarray.tolist)
     schedule = IndexedLookupSchedule(hashlib.sha256(graph.encode()).hexdigest(), tuple(indexed))

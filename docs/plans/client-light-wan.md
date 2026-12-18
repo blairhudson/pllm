@@ -378,12 +378,29 @@ the initial fill gave 1.350 versus 0.906 TPS. All token and KV prefixes
 matched. This generated fixture uses a test dealer and local client;
 trained-model throughput and client WAN costs remain open.
 
-The next context constraint is **floor count**: at 32 decisions, reuse
-needs 29,210 elements, 12,826 over the 16,384 cap. Further key compression
-alone cannot admit that request. The [shape sweep](../evidence/client-light/scaling/)
-also hit this cap at 16 decisions for every larger numerically valid shape.
-Width 32 first exceeded the RMSNorm lookup domain; depth eight at width
-four took 283 exchanges for one pair (0.44 TPS online).
+### Extending context to 32 decisions
+
+The [matched lookup cycles](../evidence/client-light/cycle/README.md#indexed-reciprocals-and-fused-scores)
+used [native arithmetic](../evidence/client-light/native-arithmetic/) in all
+arms. At 16 decisions, [adaptive floor allocation](../evidence/client-light/adaptive/)
+raised replenished throughput from 1.287 to 1.525 TPS. Adding
+[indexed reciprocals](../evidence/client-light/indexed/) reached **1.607 TPS**
+and 1.550 TPS from cold. Adding [score fusion](../evidence/client-light/score-fusion/)
+reduced exchanges from 62 to 60 per pair but delivered 1.574 TPS.
+
+At 32 decisions, indexing reduced opened elements from 29,210 to 19,104
+and fusion brought them to **15,776**, below the 16,384 cap. Both fused
+allocators matched every token and KV prefix over three responses each.
+The faster one reached **1.185 replenished TPS**, with 77–82 exchanges per
+pair and 1,260 key bytes per party left under 2 MiB. The next constraint is
+online time: even from READY stock this run reached only 1.306 TPS. The
+48-exchange and 1.5 TPS targets remain open at this length.
+
+The [shape sweep](../evidence/client-light/scaling/) hit the raw RMSNorm
+domain limit at width 32. [Reduced-mean RMSNorm](../evidence/client-light/norm-scale/)
+now admits widths 32, 64 and 128 for one pair with exact parity. All three
+still exceed the element cap in the 16-decision width sweep. Depth eight
+at width four took 283 exchanges for one pair (0.44 TPS online).
 
 ### Baseline decision: still open
 
@@ -394,8 +411,12 @@ but `ReferenceJointSelector` reconstructs both shares in one test process.
 It cannot supply private selection or feedback. The binary probe instead
 compares two shared coordinates. A separate [private tournament](../evidence/client-light/vocabulary/)
 matched greedy tokens, selected embeddings and resident KV for 4, 16 and
-256 candidates over three decisions. A 256-candidate move at width 896
-exceeded both element and payload caps. Full-vocabulary trained decoding
+256 candidates over three decisions. [Batched radix comparisons](../evidence/client-light/vocabulary-fast/)
+cut standalone 256-way selection at width four from 1.321 to 0.781 s online
+and three resident decisions from 8.405 to 7.198 s. At width 896, the
+original 256-way selector exceeded the payload cap; the radix selector
+completed in 0.791 s. These are separate peer measurements with local
+preparation. Full-vocabulary trained decoding
 remains open. `test_shared_mpc.py` rejects
 probabilistic ring-64 truncation at 40 session bits and ten million openings.
 Exact and FSS truncation have component tests; neither establishes a reviewed,

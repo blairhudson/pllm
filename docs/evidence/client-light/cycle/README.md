@@ -82,6 +82,46 @@ Median issue/encode and holder expansion took 0.026/0.020 s (budgeted) and
 they took 3.203/2.557 s (budgeted) and 0.718/2.657 s (hybrid tree).
 Each delivery total includes TCP relay setup and teardown.
 
+## Indexed reciprocals and fused scores
+
+**Use indexed reciprocals for 16 decisions and add score fusion to fit 32.**
+The [16-decision run](rtt30-lookup-16.json) and
+[32-decision run](rtt30-lookup-32.json) each use three replenished cycles
+per admitted arm, 30 ms RTT, 100/40 Mbps per party, prefix attention reuse
+and four native threads for Boolean preparation and compact arithmetic.
+Each response starts from its own prompt. All 18 responses matched the
+greedy integer oracle for every token and KV prefix. Each consumed a distinct
+session, closed both peers and refilled from empty before the next response.
+
+| Decisions | Method | Opened elements | Key B/party | Material B/party | Exchanges total (per pair) | READY TPS | Replenished TPS | Cold TPS |
+|---:|---|---:|---:|---:|---:|---:|---:|---:|
+| 16 | compact | 11,728 | 777,058 | 1,291,504 | 633 (74–80) | 1.414 | 1.287 | 1.249 |
+| 16 | adaptive | 11,728 | 1,768,216 | 2,233,630 | 507 (62–64) | 1.744 | 1.525 | 1.465 |
+| 16 | indexed | 7,248 | 1,586,792 | 1,906,664 | 496 (62) | 1.807 | **1.607** | 1.550 |
+| 16 | fused | 6,352 | 1,452,232 | 1,732,296 | 480 (60) | 1.772 | 1.574 | 1.518 |
+| 32 | fused | 15,776 | 2,095,892 | 2,969,592 | 1,271 (77–82) | 1.306 | **1.185** | 1.149 |
+| 32 | compact_fused | 15,776 | 2,015,120 | 2,892,816 | 1,308 (78–82) | 1.279 | 1.163 | 1.129 |
+
+`adaptive` changes the [short-floor allocator](../adaptive/). `indexed` adds
+[private reciprocal tables](../indexed/). `fused` adds [exact score fusion](../score-fusion/)
+to `indexed`; `compact_fused` uses both lookups with the compact allocator.
+`CycleLookups` binds the lookup schedules to the graph and reserves their
+costs before allocation. Both records carry the holder's own lookup shares
+through the same one-use delivery and retirement path as the wide floors.
+
+At 16 decisions, indexed took 9.935–9.973 s per replenished cycle. Fusing
+saved two exchanges per pair but increased mean READY response time from
+8.856 to 9.030 s. No arm reached 48 exchanges per pair.
+
+At 32 decisions, adaptive and indexed refused before delivery: 29,210 and
+19,104 elements respectively exceed 16,384. Fusion saved another 3,328,
+leaving 608 elements and only 1,260 key bytes per party for the adaptive
+allocator. The fastest run took 80.980 s for 96 decisions. Mean READY
+response alone took 24.494 s, above the 21.333 s budget for 1.5 TPS.
+Idle refill added 2.499 s on average, including actual dealer delivery
+(2,962,758 TCP stream bytes per holder). Eliminating refill alone cannot
+meet the target.
+
 ## Protocol and limits
 
 - All arms use the generated two-layer width-four lookahead binary decoder
@@ -127,6 +167,15 @@ import pllm._native
 pllm.__path__.pop(0)
 runpy.run_module("examples.benchmarks.client_light_cycle", run_name="__main__")
 ' --cycles 3 --decisions 2 --rtt-ms 30 --native-threads 4
+```
+
+For the lookup runs, use a [native arithmetic build](../native-arithmetic/README.md#reproduce)
+in the import path above. Replace the arguments after the Python snippet
+with one of these two lines:
+
+```text
+--cycles 3 --decisions 16 --rtt-ms 30 --native-arithmetic --reuse-attention --method compact --method adaptive --method indexed --method fused
+--cycles 3 --decisions 32 --rtt-ms 30 --native-arithmetic --reuse-attention --method adaptive --method indexed --method fused --method compact_fused
 ```
 
 SDK entry points: `CompactPrepPacket.deliver()` stages only a verified
