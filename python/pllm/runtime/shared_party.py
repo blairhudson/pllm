@@ -8,6 +8,7 @@ import numpy as np
 
 from .shared_carry import carry_tree_schedule
 from .shared_dpf import DpfReferenceError, pack_bit_shares, unpack_bit_shares
+from .shared_dpf_native import prepare_point_keys
 from .shared_mlp import SharedMLPWeights
 from .shared_mpc import (
     BeaverTripleShare,
@@ -74,8 +75,7 @@ class LocalPreprocessingInventory(PreprocessingSource):
         if self._fss_key_bytes + mask.key_bytes > self._max_fss_key_bytes:
             raise SharedMPCError("FSS preprocessing key budget exceeded")
         try:
-            for key in mask.comparison_keys:
-                key.prepare()
+            prepare_point_keys(mask.comparison_keys)
         except DpfReferenceError:
             for key in mask.comparison_keys:
                 key.cancel()

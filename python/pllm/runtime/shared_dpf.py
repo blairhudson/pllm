@@ -110,20 +110,25 @@ class PointKeyShare:
         self._prepare(PointKeyShare._expand_prefix)
 
     def _prepare(self, expand: Callable[[PointKeyShare], bytearray]) -> None:
+        self._begin_prepare()
+        try:
+            self._finish_prepare(expand(self))
+        except BaseException:
+            self.cancel()
+            raise
+
+    def _begin_prepare(self) -> None:
         with self._state_lock:
             if self._used or self._preparing or self._prefix is not None:
                 raise DpfReferenceError("point-key share was already prepared or consumed")
             self._preparing = True
-        try:
-            prefix = expand(self)
-            with self._state_lock:
-                if self._used:
-                    raise DpfReferenceError("point-key share was already consumed")
-                self._prefix = prefix
-                self._preparing = False
-        except BaseException:
-            self.cancel()
-            raise
+
+    def _finish_prepare(self, prefix: bytearray) -> None:
+        with self._state_lock:
+            if self._used or not self._preparing:
+                raise DpfReferenceError("point-key share was already consumed")
+            self._prefix = prefix
+            self._preparing = False
 
     def _expand_prefix(self) -> bytearray:
         size = 1 << self.bits

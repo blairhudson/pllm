@@ -1,0 +1,78 @@
+{
+  "scope": "local offline Boolean PointKeyShare preparation, both roles separately",
+  "pllm_version": "0.1.0a2",
+  "includes": "key packing, prefix expansion and one-use prefix installation",
+  "excludes": "dealer issuance, executor creation, online consumption, network",
+  "repeats": 9,
+  "comparison_layout": [
+    {
+      "bits": 2,
+      "comparisons": 4
+    },
+    {
+      "bits": 4,
+      "comparisons": 20
+    },
+    {
+      "bits": 5,
+      "comparisons": 4
+    },
+    {
+      "bits": 8,
+      "comparisons": 96
+    },
+    {
+      "bits": 9,
+      "comparisons": 2
+    },
+    {
+      "bits": 10,
+      "comparisons": 8
+    }
+  ],
+  "comparisons_per_repeat": 134,
+  "party_keys_per_repeat": 268,
+  "parallel_threads": 4,
+  "samples_seconds": {
+    "python_tree": [
+      0.22483575018122792,
+      0.23786016693338752,
+      0.24176829075440764,
+      0.24886437505483627,
+      0.23275858303532004,
+      0.2374804997816682,
+      0.2360790828242898,
+      0.24848762527108192,
+      0.2514061671681702
+    ],
+    "native_serial": [
+      0.09060999983921647,
+      0.09534766711294651,
+      0.0944819999858737,
+      0.09480200009420514,
+      0.09168733283877373,
+      0.0908431252464652,
+      0.09077820787206292,
+      0.09284849977120757,
+      0.09994370769709349
+    ],
+    "native_parallel": [
+      0.030544874724000692,
+      0.030650750268250704,
+      0.03095216676592827,
+      0.027790916617959738,
+      0.027037708088755608,
+      0.03150766622275114,
+      0.02640187507495284,
+      0.029763792175799608,
+      0.03250049985945225
+    ]
+  },
+  "median_seconds": {
+    "python_tree": 0.23786016693338752,
+    "native_serial": 0.09284849977120757,
+    "native_parallel": 0.030544874724000692
+  },
+  "python_over_native_serial": 2.5618094801694173,
+  "python_over_native_parallel": 7.787236617686582
+}
