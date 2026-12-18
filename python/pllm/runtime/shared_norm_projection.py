@@ -100,9 +100,9 @@ class SharedNormProjection:
         for indices in partitions.values():
             members = [matrices[index] for index in indices]
             widths = tuple(matrix.coefficients.shape[0] for matrix in members)
-            coefficients = _frozen(np.concatenate([m.coefficients for m in members]), "i1")
-            multipliers = _frozen(np.concatenate([m.row_multipliers for m in members]), "<i8")
-            combined = PublicQuantizedMatrix(coefficients, multipliers, members[0].scale)
+            combined = PublicQuantizedMatrix.stack(members)
+            coefficients = _frozen(combined.coefficients, "i1")
+            multipliers = _frozen(combined.row_multipliers, "<i8")
             groups.append(_ProjectionGroup(
                 tuple(indices), widths, coefficients, multipliers, combined.scale,
                 max(1, combined.scaled_bound(weighted_bound)),

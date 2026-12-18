@@ -547,7 +547,9 @@ class NetworkSharedMLP:
             self.weights.down_matrix.output_bound((product >> (scale.bit_length() - 1)) + 1),
         )
 
-    async def run(self, hidden: SharedTensor, *, hidden_bound: int) -> SharedTensor:
+    async def run(
+        self, hidden: SharedTensor, *, hidden_bound: int, batch_gate_up: bool = False,
+    ) -> SharedTensor:
         scale = hidden.scale
         if scale < 2 or scale & (scale - 1):
             raise SharedMPCError("network shared MLP scale must be a power of two of at least two")
@@ -555,20 +557,29 @@ class NetworkSharedMLP:
         if bounds.gate > scale:
             raise SharedMPCError("quadratic SiLU is calibrated only for gate values in [-1, 1]")
         runtime = self.party.runtime
-        gate, gate_bound = await self.party.quantized_linear(
-            hidden,
-            self.weights.gate_matrix,
-            f"{self.prefix}.gate_quantize",
-            signed_bound=hidden_bound,
-        )
-        up, up_bound = await self.party.quantized_linear(
-            hidden,
-            self.weights.up_matrix,
-            f"{self.prefix}.up_quantize",
-            signed_bound=hidden_bound,
-        )
-        if gate_bound != bounds.gate or up_bound != bounds.up:
-            raise SharedMPCError("network shared MLP quantization bound mismatch")
+        if batch_gate_up:
+            matrix = PublicQuantizedMatrix.stack((self.weights.gate_matrix, self.weights.up_matrix))
+            combined, bound = await self.party.quantized_linear(
+                hidden, matrix, f"{self.prefix}.gate_up_quantize", signed_bound=hidden_bound,
+            )
+            if bound != max(bounds.gate, bounds.up):
+                raise SharedMPCError("batched shared MLP quantization bound mismatch")
+            gate, up = (
+                SharedTensor(combined.session_id, f"{self.prefix}.{name}", combined.party,
+                             np.ascontiguousarray(values), combined.scale)
+                for name, values in zip(("gate", "up"), np.split(combined.values, 2, axis=-1), strict=True)
+            )
+        else:
+            gate, gate_bound = await self.party.quantized_linear(
+                hidden, self.weights.gate_matrix, f"{self.prefix}.gate_quantize",
+                signed_bound=hidden_bound,
+            )
+            up, up_bound = await self.party.quantized_linear(
+                hidden, self.weights.up_matrix, f"{self.prefix}.up_quantize",
+                signed_bound=hidden_bound,
+            )
+            if gate_bound != bounds.gate or up_bound != bounds.up:
+                raise SharedMPCError("network shared MLP quantization bound mismatch")
         square = await self.party.multiply(gate, gate, f"{self.prefix}.gate_square")
         linear = runtime.mul_public(gate, 2 * scale, f"{self.prefix}.gate_linear")
         linear = runtime.reinterpret_scale(linear, scale * scale, f"{self.prefix}.gate_aligned")

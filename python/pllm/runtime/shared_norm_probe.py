@@ -93,7 +93,7 @@ def _digest(value: str) -> str:
     return hashlib.sha256(value.encode()).hexdigest()
 
 
-def _oracle(
+def norm_oracle(
     rows: np.ndarray, config: RMSNormApproximation, refine: bool,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Independent unbounded-integer floors and real RMSNorm on encoded inputs."""
@@ -120,7 +120,26 @@ def _oracle(
     return np.asarray(integer_rows, dtype=np.int64), np.asarray(real_rows)
 
 
-def _prepare(
+def exact_probe_schedule(schedule, truncation: Truncation):
+    """Expand ordered signed floors into exact masks and one-use carry products."""
+    slots = []
+    carries = {}
+    for name, dims, bits in schedule:
+        if truncation == "fss" and bits > 10:
+            raise SharedMPCError(f"pure FSS rejects {name}: shift {bits} exceeds 10 bits")
+        if truncation == "hybrid":
+            slot = ExactSessionSlot(name, dims, bits, "fss" if bits <= 10 else "hybrid",
+                                    0 if bits <= 10 else 8)
+        else:
+            slot = ExactSessionSlot(name, dims, bits, truncation)
+        slots.append(slot)
+        start_bit = 1 if slot.method == "beaver" else slot.low_bits or slot.bits
+        for bit in range(start_bit, bits):
+            carries[f"{name}.carry.{bit}"] = dims
+    return tuple(slots), carries
+
+
+def prepare_exact_probe(
     dealer: ReferenceDealer, inventories: tuple[LocalPreprocessingInventory, ...],
     slots: tuple[ExactSessionSlot, ...], core: dict[str, tuple[int, ...]],
     carries: dict[str, tuple[int, ...]],
@@ -192,17 +211,7 @@ async def run_shared_norm_probe(
     )
     if int(rows.min()) < -signed_bound or int(rows.max()) > signed_bound:
         raise SharedMPCError("RMSNorm probe inputs exceed declared signed bound")
-    planned_slots = []
-    for name, dims, bits in schedule:
-        if truncation == "fss" and bits > 10:
-            raise SharedMPCError(f"pure FSS rejects {name}: shift {bits} exceeds 10 bits")
-        if truncation == "hybrid":
-            slot = ExactSessionSlot(name, dims, bits, "fss" if bits <= 10 else "hybrid",
-                                    0 if bits <= 10 else 8)
-        else:
-            slot = ExactSessionSlot(name, dims, bits, truncation)
-        planned_slots.append(slot)
-    slots = tuple(planned_slots)
+    slots, carries = exact_probe_schedule(schedule, truncation)
     products = {"norm.square": shape, "norm.normalize": shape}
     if refine_inverse:
         products.update({f"norm.newton_{stage}": (shape[0], 1)
@@ -230,11 +239,6 @@ async def run_shared_norm_probe(
         graph_digest, slots, max_key_bytes_per_party=2 * 1024 * 1024,
         max_material_body_bytes_per_party=max_material_bytes_per_party - core_body,
     )
-    carries = {}
-    for slot in slots:
-        start_bit = 1 if slot.method == "beaver" else slot.low_bits or slot.bits
-        for bit in range(start_bit, slot.bits):
-            carries[f"{slot.operation_id}.carry.{bit}"] = slot.shape
     entries = core_entries + len(slots) + len(carries)
     online_rounds = core_entries + len(carries) + sum(
         1 if slot.method == "beaver" else 2 for slot in slots
@@ -255,7 +259,7 @@ async def run_shared_norm_probe(
     ) for i in (0, 1))
     try:
         start = perf_counter()
-        issued = _prepare(dealer, inventories, slots, products, carries)
+        issued = prepare_exact_probe(dealer, inventories, slots, products, carries)
         for inventory, material in zip(inventories, issued, strict=True):
             inventory.bind_exact_admission(admission)
             if (inventory.remaining != entries or material.masks != admission.total_opened_elements
@@ -294,7 +298,7 @@ async def run_shared_norm_probe(
                 raise SharedMPCError("RMSNorm probe ring openings differ from issued material")
 
         actual = reconstruct(*(task.result() for task in executions)).view(np.int64)
-        expected, real = _oracle(rows, approximation, refine_inverse)
+        expected, real = norm_oracle(rows, approximation, refine_inverse)
         if not np.array_equal(actual, expected):
             raise SharedMPCError("protected RMSNorm differs from exact integer oracle")
         delta = actual.astype(float) / approximation.scale - real

@@ -280,6 +280,24 @@ in the resident-KV estimate. A live private cache still needs state parity
 and lifecycle checks. The 24-layer config passed geometry preflight; full
 checked-energy pricing still requires source tensors and range proofs.
 
+### Gate 3: shared layer on shaped TCP
+
+The [four-arm shared layer](../evidence/client-light/shared-layer/README.md)
+combines [Newton RMSNorm](../evidence/client-light/norm/README.md),
+[compatible projection batching](../evidence/client-light/projection/README.md)
+and [resident KV](../evidence/client-light/kv/README.md). At 30 ms RTT,
+resident decode cut material by 75% without cutting waits. Gate/up batching
+removed four exchanges. Hybrid exact floors then reduced exchanges from
+343 to 136 and online decode from 5.87 to 2.34 s, at a cost of 1.15 s of
+local decode preparation. This is one generated width-four layer, with
+three supplied prefill rows and one decode row. Attention alone accounts
+for 80 exchanges. Test reductions in dependent exchanges before scaling.
+
+Separately, [relaying shared FuseFSS corrections](../evidence/client-light/delivery/README.md)
+cut dealer upload 45% but increased total delivery by 4.13% in the local
+comparison. It does not reduce online rounds or apply directly to this
+arithmetic-sharing layer.
+
 ### Baseline decision: still open
 
 The SDK's `shared_party` path already exercises party-local inventory burn,

@@ -263,6 +263,21 @@ class PublicQuantizedMatrix:
             raise SharedMPCError("quantized public matrix must be two-dimensional")
         return cls(values, np.ones(values.shape[0], dtype=np.int64), 1)
 
+    @classmethod
+    def stack(cls, matrices: Sequence[PublicQuantizedMatrix]) -> PublicQuantizedMatrix:
+        """Batch output rows sharing an input width and a single signed floor."""
+        if not matrices or any(
+            m.scale != matrices[0].scale
+            or m.coefficients.shape[1] != matrices[0].coefficients.shape[1]
+            for m in matrices
+        ):
+            raise SharedMPCError("batched projections require matching scales and input widths")
+        return cls(
+            np.concatenate([m.coefficients for m in matrices]),
+            np.concatenate([m.row_multipliers for m in matrices]),
+            matrices[0].scale,
+        )
+
     def scaled_bound(self, input_bound: int) -> int:
         if input_bound <= 0:
             raise SharedMPCError("public linear signed bound must be positive")

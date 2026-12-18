@@ -77,10 +77,12 @@ def _fixture(tokens: int) -> tuple[SharedKVAttentionPlan, np.ndarray]:
     return plan, hidden
 
 
-def _oracle(
+def attention_oracle(
     plan: SharedKVAttentionPlan, hidden: np.ndarray,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Scalar integer oracle over visible positions only, without SDK arithmetic."""
+    if plan.kv_heads != 1:
+        raise ValueError("scalar probe oracle requires one KV head")
     rows = [
         [
             sum(int(x) * int(w) for x, w in zip(row, weights, strict=True))
@@ -323,7 +325,7 @@ async def run_shared_kv_probe(*, prefill: int, decode: int) -> dict:
     if type(prefill) is not int or type(decode) is not int or not 2 <= prefill <= 24 or not 1 <= decode <= 8:
         raise ValueError("local shared KV probe requires 2–24 prefill and 1–8 decode rows")
     plan, hidden = _fixture(prefill + decode)
-    clear = _oracle(plan, hidden)
+    clear = attention_oracle(plan, hidden)
     output, _, values, uniform = clear
     decode_output = output[:, :, prefill:]
     if np.array_equal(decode_output, uniform[:, :, prefill:]) or np.array_equal(

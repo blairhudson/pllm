@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import ExitStack
+from contextlib import ExitStack, asynccontextmanager
 from dataclasses import asdict, dataclass
 from math import ceil
 import socket
@@ -104,10 +104,43 @@ def _budget(seconds, commits, rate):
             "remaining_seconds_at_assumed_commits": commits / rate - seconds}
 
 
-async def _replay(waves, barriers, repetitions, link):
+class PacedPeerSocket:
+    """Length-delimited binary peer over a borrowed, shaped loopback socket."""
+
+    def __init__(self, sock):
+        self.sock = sock
+        self.uploaded_bytes = 0
+
+    async def send(self, payload: bytes) -> None:
+        frame = len(payload).to_bytes(4, "big") + payload
+        await asyncio.get_running_loop().sock_sendall(self.sock, frame)
+        self.uploaded_bytes += len(frame)
+
+    async def _read(self, size: int) -> bytes:
+        loop = asyncio.get_running_loop()
+        body = bytearray()
+        while len(body) < size:
+            chunk = await loop.sock_recv(self.sock, size - len(body))
+            if not chunk:
+                raise EOFError("paced peer closed within frame")
+            body.extend(chunk)
+        return bytes(body)
+
+    async def recv(self, maximum_bytes: int) -> bytes:
+        size = int.from_bytes(await self._read(4), "big")
+        if not 0 < size <= maximum_bytes:
+            raise ValueError("paced peer frame exceeds receive limit")
+        return await self._read(size)
+
+    async def close(self) -> None:
+        self.sock.close()
+
+
+@asynccontextmanager
+async def paced_tcp_pairs(workers, link):
+    """Yield full-duplex SDK-shaped loopback sockets and their shared access meter."""
     from pllm.runtime.native_wan import NativePartyNetwork
 
-    workers = [b for a, b, _ in waves[0] if a == "anchor"]
     roles = ("anchor", *workers)
     network = NativePartyNetwork(BENCHMARK_WAN, roles, link_conditions=link)
     loop = asyncio.get_running_loop()
@@ -134,6 +167,15 @@ async def _replay(waves, barriers, repetitions, link):
                     sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
                 endpoints["anchor", worker] = front, back
                 endpoints[worker, "anchor"] = back, front
+        yield endpoints, network
+
+
+async def _replay(waves, barriers, repetitions, link):
+    workers = [b for a, b, _ in waves[0] if a == "anchor"]
+    roles = ("anchor", *workers)
+    loop = asyncio.get_running_loop()
+    async with paced_tcp_pairs(workers, link) as (endpoints, network):
+        async with asyncio.timeout(60):
             frames = [[(*endpoints[a, b], bytes([i + 1]) * n)
                        for i, (a, b, n) in enumerate(wave)] for wave in waves]
             samples = []
