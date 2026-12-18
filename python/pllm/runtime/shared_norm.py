@@ -2,11 +2,30 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from fractions import Fraction
+from math import prod
 
 import numpy as np
 
-from .shared_mpc import SharedMPCError, SharedTensor
+from .shared_mpc import SharedMPCError, SharedTensor, _bounded_elements, _shape
 from .shared_party import SharedComputeParty
+
+
+# Bound public enumeration and each temporary comparison tensor. The sum cap
+# also keeps the staircase floor in the SDK's short FSS shift range.
+_STAIRCASE_MAX_SUM = (1 << 10) - 1
+_STAIRCASE_MAX_ELEMENTS = 16_384
+
+
+@dataclass(frozen=True, slots=True)
+class _InverseStaircase:
+    maximum_sum: int
+    thresholds: tuple[int, ...]
+    differences: tuple[int, ...]
+    last: int
+
+    @property
+    def bits(self) -> int:
+        return self.maximum_sum.bit_length()
 
 
 @dataclass(frozen=True, slots=True)
@@ -97,8 +116,25 @@ class RMSNormApproximation:
     def exact_truncation_schedule(
         self, shape: tuple[int, ...], signed_bound: int, *, prefix: str,
         refine_inverse: bool = False,
+        staircase: bool = False,
     ) -> tuple[tuple[str, tuple[int, ...], int], ...]:
-        """Exact-only schedule; validate all signed gaps before opening anything."""
+        """Validate exact floors, optionally batching Newton inverse change points."""
+        schedule, _, _ = self._exact_plan(
+            shape, signed_bound, prefix=prefix, refine_inverse=refine_inverse, staircase=staircase,
+        )
+        return schedule
+
+    def _exact_plan(
+        self, shape: tuple[int, ...], signed_bound: int, *, prefix: str,
+        refine_inverse: bool, staircase: bool,
+    ) -> tuple[tuple[tuple[str, tuple[int, ...], int], ...], RMSNormBounds, _InverseStaircase | None]:
+        if type(staircase) is not bool or (staircase and not refine_inverse):
+            raise SharedMPCError("RMSNorm staircase requires exact Newton refinement")
+        if staircase:
+            shape = _shape(shape)
+            _bounded_elements(shape, _STAIRCASE_MAX_ELEMENTS)
+            if any(type(word) is not int for word in (self.scale, self.epsilon, self.intercept, self.slope)):
+                raise SharedMPCError("RMSNorm staircase requires integer fixed-point coefficients")
         if not shape or shape[-1] != self.weight.size:
             raise SharedMPCError("RMSNorm tensor does not match approximation")
         if type(signed_bound) is not int or signed_bound <= 0:
@@ -129,7 +165,41 @@ class RMSNormApproximation:
         if any(not 0 <= bound < 1 << 62 or not 0 < shift < 63
                for _, _, shift, bound in operations):
             raise SharedMPCError("exact RMSNorm requires a strict signed gap and supported shift")
-        return tuple((f"{prefix}.{name}", dims, shift) for name, dims, shift, _ in operations)
+
+        table = None
+        if staircase:
+            # Each square is floored before summation. Keep the calibration and
+            # signed-gap checks above, but enumerate only this tighter sum range.
+            maximum_sum = shape[-1] * (bounds.square >> bits)
+            table = self._inverse_staircase(maximum_sum)
+            operations = [operations[0], *operations[-2:]]
+            if table.thresholds:
+                comparison_shape = (*shape[:-1], len(table.thresholds))
+                _bounded_elements(comparison_shape, _STAIRCASE_MAX_ELEMENTS)
+                operations.insert(1, ("staircase_truncate", comparison_shape, table.bits, maximum_sum))
+        schedule = tuple((f"{prefix}.{name}", dims, shift) for name, dims, shift, _ in operations)
+        return schedule, bounds, table
+
+    def _inverse_staircase(self, maximum_sum: int) -> _InverseStaircase:
+        if not 0 <= maximum_sum <= _STAIRCASE_MAX_SUM:
+            raise SharedMPCError("RMSNorm staircase sum exceeds its supported domain")
+        scale = self.scale
+        width = int(self.weight.size)
+        mean_scale = scale << (width - 1).bit_length()
+        mean_coefficient = round(Fraction(mean_scale, width))
+        thresholds, differences = [], []
+        last = 0
+        for total in range(maximum_sum + 1):
+            statistic = self.epsilon + total * mean_coefficient // mean_scale
+            inverse = self.intercept + statistic * self.slope // scale
+            inverse_square = inverse * inverse // scale
+            residual = 3 * scale - statistic * inverse_square // scale
+            refined = inverse * residual // (2 * scale)
+            if total and last != refined:
+                thresholds.append(total)
+                differences.append(refined - last)
+            last = refined
+        return _InverseStaircase(maximum_sum, tuple(thresholds), tuple(differences), last)
 
 
 @dataclass(frozen=True, slots=True)
@@ -153,13 +223,19 @@ class NetworkSharedRMSNorm:
         *,
         prefix: str,
         refine_inverse: bool = False,
+        staircase: bool = False,
     ) -> None:
         if not prefix:
             raise ValueError("RMSNorm operation prefix cannot be empty")
+        if type(staircase) is not bool or (
+            staircase and (not refine_inverse or party.truncation_method == "probabilistic")
+        ):
+            raise SharedMPCError("RMSNorm staircase requires exact Newton refinement")
         self.party = party
         self.approximation = approximation
         self.prefix = prefix
         self.refine_inverse = refine_inverse
+        self.staircase = staircase
 
     def bounds(self, signed_bound: int) -> RMSNormBounds:
         return self.approximation.bounds(signed_bound, refine_inverse=self.refine_inverse)
@@ -190,31 +266,29 @@ class NetworkSharedRMSNorm:
             bits=bits + 1, signed_bound=max(1, update_bound),
         )
 
-    async def run(self, value: SharedTensor, *, signed_bound: int) -> SharedTensor:
-        approximation = self.approximation
-        if value.scale != approximation.scale or value.shape[-1] != approximation.weight.size:
-            raise SharedMPCError("RMSNorm tensor does not match approximation")
+    async def _evaluate_staircase(self, total: SharedTensor, table: _InverseStaircase) -> SharedTensor:
         runtime = self.party.runtime
+        if not table.thresholds:
+            zero = runtime.mul_public(total, 0, f"{self.prefix}.staircase_zero")
+            return runtime.add_public(zero, table.last, f"{self.prefix}.inverse")
+        batch = runtime.broadcast_last(total, len(table.thresholds), f"{self.prefix}.staircase_sum")
+        gaps = runtime.add_public(batch, [-t for t in table.thresholds], f"{self.prefix}.staircase_gaps")
+        gaps = runtime.reinterpret_scale(gaps, 1 << table.bits, f"{self.prefix}.staircase_scaled")
+        # Since 2**bits > maximum_sum, each signed floor is -1 below
+        # its threshold and 0 otherwise. The weighted differences telescope.
+        floors = await self.party.truncate(
+            gaps, f"{self.prefix}.staircase_truncate", bits=table.bits, signed_bound=table.maximum_sum,
+        )
+        weighted = runtime.mul_public_tensor(floors, table.differences, f"{self.prefix}.staircase_delta")
+        lower = runtime.sum_last(weighted, f"{self.prefix}.staircase_reduce")
+        inverse = runtime.add_public(lower, table.last, f"{self.prefix}.staircase_value")
+        return runtime.reinterpret_scale(inverse, total.scale, f"{self.prefix}.inverse")
+
+    async def _inverse(self, total: SharedTensor, bounds: RMSNormBounds) -> SharedTensor:
+        runtime = self.party.runtime
+        approximation = self.approximation
         scale = approximation.scale
         fraction_bits = scale.bit_length() - 1
-        bounds = self.bounds(signed_bound)
-        if bounds.statistic > self.approximation.maximum_statistic:
-            raise SharedMPCError("RMSNorm bound exceeds calibrated approximation interval")
-        if self.party.truncation_method != "probabilistic":
-            approximation.exact_truncation_schedule(
-                value.shape, signed_bound, prefix=self.prefix, refine_inverse=self.refine_inverse,
-            )
-        elif self.refine_inverse:
-            raise SharedMPCError("RMSNorm Newton refinement requires exact truncation")
-
-        square = await self.party.multiply(value, value, f"{self.prefix}.square")
-        square = await self.party.truncate(
-            square,
-            f"{self.prefix}.square_truncate",
-            bits=fraction_bits,
-            signed_bound=bounds.square,
-        )
-        total = runtime.sum_last(square, f"{self.prefix}.sum")
         mean_scale = 1 << (fraction_bits + (approximation.weight.size - 1).bit_length())
         mean_coefficient = round(Fraction(mean_scale, approximation.weight.size))
         statistic = runtime.mul_public(total, mean_coefficient, f"{self.prefix}.mean_product")
@@ -248,6 +322,45 @@ class NetworkSharedRMSNorm:
         inverse = runtime.add_public(inverse, approximation.intercept, f"{self.prefix}.inverse")
         if self.refine_inverse:
             inverse = await self._refine(statistic, inverse, bounds)
+        return inverse
+
+    async def run(self, value: SharedTensor, *, signed_bound: int) -> SharedTensor:
+        approximation = self.approximation
+        if value.scale != approximation.scale or value.shape[-1] != approximation.weight.size:
+            raise SharedMPCError("RMSNorm tensor does not match approximation")
+        runtime = self.party.runtime
+        scale = approximation.scale
+        fraction_bits = scale.bit_length() - 1
+        table = None
+        if self.party.truncation_method != "probabilistic":
+            schedule, bounds, table = approximation._exact_plan(
+                value.shape, signed_bound, prefix=self.prefix,
+                refine_inverse=self.refine_inverse, staircase=self.staircase,
+            )
+            if self.staircase:
+                if self.party.truncation_method == "fss" and any(bits > 10 for _, _, bits in schedule):
+                    raise SharedMPCError("RMSNorm staircase schedule exceeds pure FSS shift width")
+                if any(prod(dims) > self.party.max_opening_elements for _, dims, _ in schedule):
+                    raise SharedMPCError("RMSNorm staircase schedule exceeds peer opening limit")
+        else:
+            bounds = self.bounds(signed_bound)
+            if bounds.statistic > approximation.maximum_statistic:
+                raise SharedMPCError("RMSNorm bound exceeds calibrated approximation interval")
+            if self.refine_inverse:
+                raise SharedMPCError("RMSNorm Newton refinement requires exact truncation")
+
+        square = await self.party.multiply(value, value, f"{self.prefix}.square")
+        square = await self.party.truncate(
+            square,
+            f"{self.prefix}.square_truncate",
+            bits=fraction_bits,
+            signed_bound=bounds.square,
+        )
+        total = runtime.sum_last(square, f"{self.prefix}.sum")
+        if table is None:
+            inverse = await self._inverse(total, bounds)
+        else:
+            inverse = await self._evaluate_staircase(total, table)
         inverse = runtime.broadcast_last(
             inverse, value.shape[-1], f"{self.prefix}.inverse_broadcast"
         )
