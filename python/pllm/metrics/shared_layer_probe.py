@@ -26,7 +26,9 @@ from pllm.runtime.shared_mpc import (
     SharedMPCError, reconstruct,
 )
 from pllm.runtime.shared_norm import RMSNormApproximation
-from pllm.runtime.shared_norm_probe import exact_probe_schedule, norm_oracle, party_truncation, prepare_exact_probe
+from pllm.runtime.shared_norm_probe import (
+    _IssuedMaterial, exact_probe_schedule, norm_oracle, party_truncation, prepare_exact_probe,
+)
 from pllm.runtime.shared_party import LocalPreprocessingInventory, SharedComputeParty
 from pllm.runtime.shared_session import SharedPeerConnection, SharedSessionCommitment, SharedSessionState
 from pllm.runtime.shared_wide import WideComputeParty, WidePreprocessingInventory, prepare_wide_steps
@@ -135,12 +137,12 @@ def _prepare_packets(source, encoding, core, carries):
         left, right = (packet.prepare_offline() for packet in packets)
         if left != right or left.point_key_body_bytes != admission.per_party_key_bytes:
             raise SharedMPCError("packet inventories differ from exact admission")
-        material = dict(
+        material = asdict(_IssuedMaterial(
             masks=admission.total_opened_elements,
             core_triples=sum(map(prod, core.values())), carry_triples=sum(map(prod, carries.values())),
             fss_keys=sum(prod(slot.shape) for slot in admission.slots if slot.method != "beaver"),
             key_bytes=left.point_key_body_bytes, body_bytes=left.array_bytes + left.point_key_body_bytes,
-        )
+        ))
         metrics = dict(encoding=asdict(encoding), encoded_bytes=[p.encoded.encoded_bytes for p in packets],
                        ready_bytes_per_party=left.body_bytes)
         for packet in packets:
@@ -290,6 +292,12 @@ def prepare_shared_steps(graph, schedules, truncation, prepare, *,
         raise
 
 
+def _ring_words(material):
+    """Matrix work counts scalar products, but opens each masked operand only once."""
+    scalar = material["core_triples"] - material.get("matrix_work_elements", 0)
+    return material["masks"] + 2 * (scalar + material["carry_triples"]) + material.get("matrix_opening_words", 0)
+
+
 async def execute_shared_steps(link, prepared, execute, verify):
     """Claim prepared material once, for one shaped peer session."""
     material = prepared._take_material()
@@ -334,8 +342,7 @@ async def execute_shared_steps(link, prepared, execute, verify):
                     for p, (frames, remaining, opened) in zip(parties, before, strict=True):
                         if (p.peer.stats.sent_frames - frames != step["dependent_duplex_rounds"]
                                 or remaining - p.preprocessing.remaining != step["inventory_entries"]
-                                or p.runtime.stats.opened_elements - opened != m["masks"] + 2 * (
-                                    m["core_triples"] + m["carry_triples"])):
+                                or p.runtime.stats.opened_elements - opened != _ring_words(m)):
                             raise SharedMPCError("measured layer execution differs from schedule")
                 if any(p.preprocessing.remaining or p.peer.stats.received_frames != commitment.maximum_operations
                        for p in parties):

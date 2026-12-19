@@ -13,13 +13,14 @@ import numpy as np
 
 from .shared_adaptive import ADAPTIVE_FLOOR_LIMIT, ADAPTIVE_KEY_LIMIT
 from .shared_mpc import ExactSessionAdmission, SharedMPCError, SharedTensor, _shape
+from .shared_seeded_boolean import SeededBooleanMaterial
 from .shared_score_fusion_packed import (
     finish_score_conversion,
     issue_score_conversion,
     score_conversion_bytes,
     score_conversion_input,
 )
-from .shared_score_selectors import _bits, _pack, _random_bits, _unpack
+from .shared_score_selectors import _ScoreBooleanBatch, _bits, _gate_opening_chunks, _pack, _random_bits, _unpack
 
 if TYPE_CHECKING:
     from .shared_party import SharedComputeParty
@@ -27,6 +28,8 @@ if TYPE_CHECKING:
 
 # Match the packed Boolean opening bound of the score-selector circuit.
 _MAX_FRAME_BITS = ADAPTIVE_FLOOR_LIMIT
+MAX_BOOLEAN_FLOOR_SHIFT = 8
+MAX_BOOLEAN_FLOOR_BITS = 16
 
 
 @dataclass(frozen=True, slots=True)
@@ -228,20 +231,287 @@ class BooleanCarryComparison:
             raise
 
     def check(self, party: SharedComputeParty) -> BooleanComparisonInventory:
-        runtime, peer = party.runtime, party.peer
-        source = getattr(party.preprocessing, "boolean_comparisons", None)
+        return _check_slot(self, party)
+
+
+def _floor_gate_counts(low: int, high: int) -> tuple[int, ...]:
+    counts = [low + high]
+    while low > 1 or high > 1:
+        counts.append((1 if low == 2 else 2 * (low // 2)) + 2 * (high // 2))
+        low, high = (low + 1) // 2, (high + 1) // 2
+    return (*counts, 1)
+
+
+def _root_merge_counts(width: int) -> tuple[int, ...]:
+    counts = []
+    while width > 1:
+        counts.append(1 if width == 2 else 2 * (width // 2))
+        width = (width + 1) // 2
+    return tuple(counts)
+
+
+@dataclass(frozen=True, slots=True)
+class BooleanCarryTruncation:
+    """Exact signed floor via Boolean carries of two reduced additive shares."""
+
+    operation_id: str
+    shape: tuple[int, ...]
+    bits: int
+    signed_bound: int
+    opened_elements: ClassVar[int] = 0
+    gate_counts: tuple[int, ...] = field(init=False)
+    fingerprint: str = field(init=False)
+
+    def __post_init__(self) -> None:
+        shape = _shape(self.shape)
         if (
-            source is None or party.truncation_method == "probabilistic"
-            or (source.session_id, source.party) != (runtime.session_id, runtime.party)
-            or (source.graph_digest, source.schedule_digest) != (
-                peer.state.commitment.graph_fingerprint, peer.state.commitment.schedule_digest,
-            )
+            type(self.operation_id) is not str or not self.operation_id
+            or type(self.bits) is not int or not 1 <= self.bits <= MAX_BOOLEAN_FLOOR_SHIFT
+            or type(self.signed_bound) is not int or not 0 <= self.signed_bound < 1 << (MAX_BOOLEAN_FLOOR_BITS - 1)
+            or 2 * prod(shape) > _MAX_FRAME_BITS
         ):
-            raise SharedMPCError("Boolean carry comparison lacks peer-bound material")
-        if self.elements > party.max_opening_elements or self.opening_payload_bytes > peer.max_payload_bytes:
-            raise SharedMPCError("Boolean carry comparison exceeds peer opening limits")
-        source._check(self)
-        return source
+            raise SharedMPCError("Boolean carry floor has invalid identity, shape, shift or signed bound")
+        object.__setattr__(self, "shape", shape)
+        if self.width - self.bits == 1:
+            counts = (self.bits, *_root_merge_counts(self.bits))
+        elif self.parallel_roots:
+            low, full = _root_merge_counts(self.bits), _root_merge_counts(self.width)
+            counts = (self.width, *(count + (low[i] if i < len(low) else 0) for i, count in enumerate(full)))
+        else:
+            counts = _floor_gate_counts(self.bits, self.width - self.bits)
+        object.__setattr__(self, "gate_counts", counts)
+        if any(len(name.encode()) > 128 for name in self.frame_operations):
+            raise SharedMPCError("Boolean carry floor frame identity is too long")
+        object.__setattr__(self, "fingerprint", _digest([
+            "pllm.boolean-carry-floor.v1", self.operation_id, shape, self.bits, self.signed_bound, self.gate_counts,
+        ]))
+
+    @property
+    def width(self) -> int:
+        return max(self.bits, self.signed_bound.bit_length()) + 1
+
+    @property
+    def parallel_roots(self) -> bool:
+        return (self.width - 1).bit_length() == (max(self.bits, self.width - self.bits) - 1).bit_length()
+
+    @property
+    def elements(self) -> int:
+        return prod(self.shape)
+
+    @property
+    def and_gates(self) -> int:
+        return self.elements * sum(self.gate_counts)
+
+    @property
+    def conversion_bits(self) -> int:
+        return self.elements if self.width - self.bits == 1 else 2 * self.elements
+
+    @property
+    def boolean_opening_bits(self) -> int:
+        return 2 * self.and_gates
+
+    @property
+    def _seeded(self) -> SeededBooleanMaterial:
+        return SeededBooleanMaterial(self.and_gates, self.conversion_bits)
+
+    @property
+    def key_bytes(self) -> int:
+        return self._seeded.encoded_bytes
+
+    @property
+    def body_bytes(self) -> int:
+        return self.key_bytes
+
+    @property
+    def opening_chunks(self) -> tuple[tuple[int, ...], ...]:
+        return _gate_opening_chunks(self.gate_counts, self.elements, _MAX_FRAME_BITS)
+
+    @property
+    def frame_operations(self) -> tuple[str, ...]:
+        count = sum(map(len, self.opening_chunks))
+        return (self.operation_id, *(f"{self.operation_id}.and{i}" for i in range(1, count)),
+                f"{self.operation_id}.bit")
+
+    @property
+    def exchanges(self) -> int:
+        return len(self.frame_operations)
+
+    @property
+    def opening_payload_bytes(self) -> int:
+        bits = max(self.conversion_bits, *(max(sizes) for sizes in self.opening_chunks))
+        return (bits + 7) // 8
+
+    @property
+    def peer_payload_bytes(self) -> int:
+        return (self.conversion_bits + 7) // 8 + sum(
+            (bits + 7) // 8 for sizes in self.opening_chunks for bits in sizes
+        )
+
+    def _issue(self) -> tuple[bytes, bytes]:
+        return self._seeded.issue()
+
+    def _check_body(self, body: bytes) -> None:
+        if len(body) != self.body_bytes:
+            raise SharedMPCError("Boolean carry floor body differs from its slot")
+
+    def check(self, party: SharedComputeParty) -> BooleanComparisonInventory:
+        return _check_slot(self, party)
+
+    async def run(
+        self, party: SharedComputeParty, value: SharedTensor, *, bits: int, signed_bound: int,
+    ) -> SharedTensor:
+        runtime, peer = party.runtime, party.peer
+        try:
+            runtime._check(value)
+            if (
+                value.shape != self.shape or type(bits) is not int or bits != self.bits
+                or type(signed_bound) is not int or not 0 <= signed_bound <= self.signed_bound
+                or value.scale % (1 << self.bits)
+            ):
+                raise SharedMPCError("Boolean carry floor differs from its admitted inputs")
+            source = self.check(party)
+            if peer.stats.sent_frames + self.exchanges > peer.state.commitment.maximum_operations:
+                raise SharedMPCError("Boolean carry floor exceeds the remaining peer frame limit")
+            body = source._take(self)
+            runtime._burn_ledger.burn(runtime.session_id, runtime.party, "boolean carry floor", self.operation_id)
+            triples, xor, ring = self._seeded.expand(body, runtime.party)
+            operations = iter(self.frame_operations)
+
+            async def exchange(kind: str, local: bytes) -> bytes:
+                runtime.stats.uploaded_bytes += len(local)
+                remote = await peer.exchange(kind, next(operations), local)
+                runtime.stats.downloaded_bytes += len(remote)
+                source.require_active()
+                peer.state.channel_id
+                return remote
+
+            async def open_and(local: bytes) -> bytes:
+                return await exchange("lookup.boolean_carry.and", local)
+
+            batch = _ScoreBooleanBatch(
+                triples.reshape(3, self.elements, -1), runtime.party, self.opening_chunks, open_and,
+            )
+            sign = 1 << (self.width - 1)
+            local = value.values.ravel() & np.uint64((1 << self.width) - 1)
+            bit_shares = _bits(local, self.width)
+            sign_only = self.width - bits == 1
+            if sign_only:
+                # The signed quotient is -1 or 0; the reduced ring's sign bit suffices.
+                carry, = await _parallel_floor_carries(bit_shares[:, :-1], (bits,), runtime.party, batch)
+                carries = carry ^ bit_shares[:, -1:]
+            else:
+                if runtime.party == 0:
+                    local ^= np.uint64(sign)  # Add the signed bias in the reduced ring.
+                    bit_shares[:, -1] ^= 1
+                if self.parallel_roots:
+                    carries = np.concatenate(
+                        await _parallel_floor_carries(bit_shares, (bits, self.width), runtime.party, batch), axis=1,
+                    )
+                else:
+                    carries = await _split_floor_carries(bit_shares, bits, runtime.party, batch)
+            batch.finish()
+            masked = _pack(carries.ravel() ^ xor)
+            remote = await exchange("lookup.boolean_carry.bit", masked)
+            converted = finish_score_conversion(masked, remote, runtime.party, ring.reshape(carries.shape))
+            if next(operations, None) is not None:
+                raise SharedMPCError("Boolean carry floor did not use its full admitted circuit")
+
+            # Add the carry across the floor boundary and subtract wrap in the
+            # reduced ring. Unbias in quotient units (the bias is a multiple of 2^bits).
+            if sign_only:
+                output = -converted
+            else:
+                low, wrap = converted.T
+                output = (local >> np.uint64(bits)) + low - (wrap << np.uint64(self.width - bits))
+                if runtime.party == 0:
+                    output -= np.uint64(sign >> bits)
+            return SharedTensor(runtime.session_id, self.operation_id, runtime.party,
+                                output.reshape(self.shape), value.scale >> bits)
+        except BaseException as exc:
+            peer.state.abort(f"Boolean carry floor failed: {type(exc).__name__}")
+            party.preprocessing.cancel()
+            raise
+
+
+async def _parallel_floor_carries(
+    local: np.ndarray, widths: tuple[int, ...], party: int, batch: _ScoreBooleanBatch,
+) -> tuple[np.ndarray, ...]:
+    zeros = np.zeros_like(local)
+    inputs = (local, zeros) if party == 0 else (zeros, local)
+    generate = await batch.multiply(*inputs)
+    trees = [(generate[:, :width], local[:, :width]) for width in widths]
+    while any(g.shape[1] > 1 for g, _ in trees):
+        left, right, ends = [], [], []
+        for g, p in trees:
+            width = g.shape[1]
+            end = width - width % 2
+            high = p[:, 1:end:2]
+            left.append(high)
+            right.append(g[:, :end:2])
+            if width > 2:
+                left.append(high)
+                right.append(p[:, :end:2])
+            ends.append(end)
+        merged = await batch.multiply(np.concatenate(left, axis=1), np.concatenate(right, axis=1))
+        offset = 0
+        for i, ((g, p), end) in enumerate(zip(trees, ends, strict=True)):
+            pairs = end // 2
+            next_g = np.concatenate((g[:, 1:end:2] ^ merged[:, offset:offset + pairs], g[:, end:]), axis=1)
+            offset += pairs
+            if g.shape[1] > 2:
+                p = np.concatenate((merged[:, offset:offset + pairs], p[:, end:]), axis=1)
+                offset += pairs
+            trees[i] = next_g, p
+    return tuple(g for g, _ in trees)
+
+
+async def _split_floor_carries(
+    local: np.ndarray, bits: int, party: int, batch: _ScoreBooleanBatch,
+) -> np.ndarray:
+    zeros = np.zeros_like(local)
+    inputs = (local, zeros) if party == 0 else (zeros, local)
+    generate = await batch.multiply(*inputs)
+    lo, hi = np.split(generate, (bits,), axis=1)
+    lo_propagate, hi_propagate = np.split(local, (bits,), axis=1)
+    while lo.shape[1] > 1 or hi.shape[1] > 1:
+        low_pairs, high_pairs = lo.shape[1] // 2, hi.shape[1] // 2
+        low_end, high_end = 2 * low_pairs, 2 * high_pairs
+        low_high = lo_propagate[:, 1:low_end:2]
+        high_high = hi_propagate[:, 1:high_end:2]
+        left = [low_high, high_high, high_high]
+        right = [lo[:, :low_end:2], hi[:, :high_end:2], hi_propagate[:, :high_end:2]]
+        if lo.shape[1] > 2:
+            left.append(low_high)
+            right.append(lo_propagate[:, :low_end:2])
+        products = await batch.multiply(np.concatenate(left, axis=1), np.concatenate(right, axis=1))
+        lo_merge, hi_merge, hi_prop, lo_prop = np.split(
+            products, (low_pairs, low_pairs + high_pairs, low_pairs + 2 * high_pairs), axis=1,
+        )
+        lo = np.concatenate((lo[:, 1:low_end:2] ^ lo_merge, lo[:, low_end:]), axis=1)
+        hi = np.concatenate((hi[:, 1:high_end:2] ^ hi_merge, hi[:, high_end:]), axis=1)
+        lo_propagate = np.concatenate((lo_prop, lo_propagate[:, low_end:]), axis=1)
+        hi_propagate = np.concatenate((hi_prop, hi_propagate[:, high_end:]), axis=1)
+    return np.concatenate((lo, hi ^ await batch.multiply(hi_propagate, lo)), axis=1)
+
+
+BooleanSlot = BooleanCarryComparison | BooleanCarryTruncation
+
+
+def _check_slot(slot: BooleanSlot, party: SharedComputeParty) -> BooleanComparisonInventory:
+    runtime, peer = party.runtime, party.peer
+    source = getattr(party.preprocessing, "boolean_comparisons", None)
+    if (
+        source is None or party.truncation_method == "probabilistic"
+        or (source.session_id, source.party) != (runtime.session_id, runtime.party)
+        or (source.graph_digest, source.schedule_digest) != (
+            peer.state.commitment.graph_fingerprint, peer.state.commitment.schedule_digest,
+        )
+    ):
+        raise SharedMPCError("Boolean carry comparison lacks peer-bound material")
+    if slot.elements > party.max_opening_elements or slot.opening_payload_bytes > peer.max_payload_bytes:
+        raise SharedMPCError("Boolean carry comparison exceeds peer opening limits")
+    source._check(slot)
+    return source
 
 
 def _digest(value: object) -> str:
@@ -253,7 +523,7 @@ class BooleanComparisonSchedule:
     """Commit all Boolean slots in decision order before other lookup schedules."""
 
     base_graph_digest: str
-    stages: tuple[tuple[BooleanCarryComparison, ...], ...]
+    stages: tuple[tuple[BooleanSlot, ...], ...]
     graph_digest: str = field(init=False)
 
     def __post_init__(self) -> None:
@@ -264,7 +534,7 @@ class BooleanComparisonSchedule:
         ):
             raise SharedMPCError("Boolean carry comparison schedule has invalid stages")
         slots = self.slots
-        if any(type(slot) is not BooleanCarryComparison for slot in slots):
+        if any(type(slot) not in (BooleanCarryComparison, BooleanCarryTruncation) for slot in slots):
             raise SharedMPCError("Boolean carry comparison schedule has invalid slots")
         names = tuple(name for slot in slots for name in slot.frame_operations)
         if (
@@ -273,9 +543,8 @@ class BooleanComparisonSchedule:
             or len(names) > 4096 or len(set(names)) != len(names)
         ):
             raise SharedMPCError("Boolean carry comparison schedule has invalid or colliding operations")
-        # Material cap also bounds exact Boolean work: each gate costs three
-        # stored bits per role and exactly two masked bits opened per role.
-        if self.key_bytes > ADAPTIVE_KEY_LIMIT:
+        # Keep the expanded gate-work limit even when delivery uses seeds.
+        if self.key_bytes > ADAPTIVE_KEY_LIMIT or sum(3 * slot.and_gates for slot in slots) > 8 * ADAPTIVE_KEY_LIMIT:
             raise SharedMPCError("Boolean carry comparison exceeds the aggregate material budget")
         object.__setattr__(self, "graph_digest", _digest([
             "pllm.boolean-comparison-schedule.v1", self.base_graph_digest,
@@ -283,7 +552,7 @@ class BooleanComparisonSchedule:
         ]))
 
     @property
-    def slots(self) -> tuple[BooleanCarryComparison, ...]:
+    def slots(self) -> tuple[BooleanSlot, ...]:
         return tuple(slot for stage in self.stages for slot in stage)
 
     @property
@@ -306,6 +575,9 @@ class BooleanComparisonInventory:
         self._lock = Lock()
         self._cancelled = False
         self._material: dict[str, tuple[str, bytes]] = {}
+        self._truncations = {
+            slot.operation_id: slot for slot in schedule.slots if isinstance(slot, BooleanCarryTruncation)
+        }
         try:
             for slot in schedule.slots:
                 body = bytes(read(slot.body_bytes))
@@ -323,7 +595,10 @@ class BooleanComparisonInventory:
         with self._lock:
             return len(self._material)
 
-    def _lookup(self, slot: BooleanCarryComparison) -> bytes:
+    def lookup_truncation(self, operation: str) -> BooleanCarryTruncation | None:
+        return self._truncations.get(operation)
+
+    def _lookup(self, slot: BooleanSlot) -> bytes:
         item = self._material.get(slot.operation_id)
         if self._cancelled or item is None:
             raise SharedMPCError("Boolean carry comparison material is unavailable or consumed")
@@ -332,11 +607,11 @@ class BooleanComparisonInventory:
             raise SharedMPCError("Boolean carry comparison differs from its admitted slot")
         return body
 
-    def _check(self, slot: BooleanCarryComparison) -> None:
+    def _check(self, slot: BooleanSlot) -> None:
         with self._lock:
             self._lookup(slot)
 
-    def _take(self, slot: BooleanCarryComparison) -> bytes:
+    def _take(self, slot: BooleanSlot) -> bytes:
         with self._lock:
             body = self._lookup(slot)
             del self._material[slot.operation_id]

@@ -2,15 +2,18 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from math import prod
 from typing import Literal
 
 import numpy as np
 
+from .shared_adaptive import ADAPTIVE_FLOOR_LIMIT
 from .shared_attention import NetworkSharedKVAttention, SharedKVAttentionPlan
+from .shared_boolean_comparison import BooleanCarryTruncation, MAX_BOOLEAN_FLOOR_BITS, MAX_BOOLEAN_FLOOR_SHIFT
 from .shared_indexed import IntervalIndexedLookup
 from .shared_mlp import (
-    CARRY_GATE_FUSION, FOLDED_PRODUCT_LOOKUP, PROJECTION_FUSIONS, NetworkGateFusion, SharedMLPWeights,
+    CARRY_GATE_FUSION, FOLDED_PRODUCT_LOOKUP, PROJECTION_FUSIONS, NetworkGateFusion, SharedMLPBounds, SharedMLPWeights,
     network_mlp_schedule,
 )
 from .shared_mpc import PublicQuantizedMatrix, SharedMPCError, SharedTensor
@@ -18,7 +21,7 @@ from .shared_norm import NetworkSharedRMSNorm, RMSNormApproximation
 from .shared_norm_fusion import (
     RMSNormLookupMethod, check_norm_lookup_method, uses_joint_tail_lookup, uses_square_lookup,
 )
-from .shared_party import NetworkSharedMLP, SharedComputeParty, SharedMLPBounds
+from .shared_party import NetworkSharedMLP, SharedComputeParty
 from .shared_periodic import _PeriodicLayer
 from .shared_prefix import NetworkSharedPrefixAttention, PREFIX_ROWS
 from .shared_qkv_projection import CandidateQKV
@@ -27,6 +30,7 @@ from .shared_qkv_projection import CandidateQKV
 _LayerNormLookupMethod = RMSNormLookupMethod | Literal[
     "square_inverse_pre_tail_interval", "square_inverse_post_tail_interval",
 ]
+NormWeightSite = Literal["pre", "post"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -47,6 +51,8 @@ class SharedLayerPlan:
     fuse_norm_tail: bool = False
     norm_lookup: _LayerNormLookupMethod | None = None
     gate_fusion: NetworkGateFusion | None = None
+    boolean_short_floors: bool = field(default=False, kw_only=True)
+    boolean_norm_weight_floors: tuple[NormWeightSite, ...] = field(default=(), kw_only=True)
 
     def __post_init__(self):
         a = self.attention
@@ -76,6 +82,10 @@ class SharedLayerPlan:
             raise SharedMPCError("compact RMSNorm staircase requires staircase normalization")
         if type(self.fuse_norm_tail) is not bool:
             raise SharedMPCError("RMSNorm tail fusion flag must be Boolean")
+        if type(self.boolean_short_floors) is not bool:
+            raise SharedMPCError("short floor circuit flag must be Boolean")
+        if self.boolean_norm_weight_floors not in ((), ("pre",), ("post",), ("pre", "post")):
+            raise SharedMPCError("short norm floor sites must be an ordered subset of pre and post")
         check_norm_lookup_method(self._norm_lookup("pre"), staircase=self.staircase_norm)
         check_norm_lookup_method(self._norm_lookup("post"), staircase=self.staircase_norm)
         if self.gate_fusion is not None and (type(self.gate_fusion) is not str
@@ -145,6 +155,8 @@ class SharedLayerPlan:
             raise SharedMPCError("invalid shared layer step")
         if type(shared_prefix) is not bool or (shared_prefix and (batch != 2 or stop - start != 2)):
             raise SharedMPCError("shared prefix requires two rows and two branches")
+        if shared_prefix and self.attention.contracted_products:
+            raise SharedMPCError("contracted attention requires ordinary KV rows")
         if type(preprojected_qkv) is not bool or (
             preprojected_qkv and (not start or (not shared_prefix and stop - start != 1))
         ):
@@ -153,15 +165,34 @@ class SharedLayerPlan:
         rows = PREFIX_ROWS if shared_prefix else (batch, stop - start)
         floors, products = [], {}
 
+        def floor(name, shape, bits, bound, *, use_boolean=None):
+            if use_boolean is None:
+                use_boolean = self.boolean_short_floors
+            if (
+                use_boolean and bits <= MAX_BOOLEAN_FLOOR_SHIFT
+                and bound < 1 << (MAX_BOOLEAN_FLOOR_BITS - 1) and 2 * prod(shape) <= ADAPTIVE_FLOOR_LIMIT
+            ):
+                if lookups is None:
+                    raise SharedMPCError("short floor circuit requires a typed lookup schedule")
+                lookups.append(BooleanCarryTruncation(name, shape, bits, bound))
+            else:
+                floors.append((name, shape, bits))
+
         def norm(site, approximation, bound):
             name = f"{base}.{site}"
             lookup_method = self._norm_lookup(site)
             norm_shape = (*rows, approximation.weight.size)
-            floors.extend(approximation.exact_truncation_schedule(
+            weight_bounds = {} if site in self.boolean_norm_weight_floors else None
+            shifts = approximation.exact_truncation_schedule(
                 norm_shape, bound, prefix=name, refine_inverse=True, staircase=self.staircase_norm,
                 compact_staircase=self.compact_norm_staircase, fuse_tail=self.fuse_norm_tail,
-                lookup_method=lookup_method, lookups=lookups,
-            ))
+                lookup_method=lookup_method, lookups=lookups, weight_floor_bounds=weight_bounds,
+            )
+            for operation, shape, bits in shifts:
+                if weight_bounds and operation in weight_bounds:
+                    floor(operation, shape, bits, weight_bounds[operation], use_boolean=True)
+                else:
+                    floors.append((operation, shape, bits))
             if not uses_square_lookup(lookup_method):
                 products[f"{name}.square"] = norm_shape
             if not uses_joint_tail_lookup(lookup_method):
@@ -170,7 +201,7 @@ class SharedLayerPlan:
                 for stage in ("square", "statistic", "update"):
                     products[f"{name}.newton_{stage}"] = (*rows, 1)
 
-        normalized, _, residual, mlp_bound = self.bounds
+        normalized, attended, residual, mlp_bound = self.bounds
         if not preprojected_qkv:
             norm("pre", self.before_attention if _periodic is None else _periodic.before_attention,
                  self.input_bound)
@@ -187,24 +218,34 @@ class SharedLayerPlan:
                 else:
                     lookups.append(op.indexed if op.indexed is not None else op.fusion)
             elif op.shift:
-                if preprojected_qkv and op.operation_id.startswith(f"{base}.qkv."):
-                    continue
-                floors.append((op.operation_id, op.shape, op.shift))
+                if op.operation_id.startswith(f"{base}.qkv."):
+                    if not preprojected_qkv:
+                        bound = self.attention.projection.scaled_bound(normalized) if self.boolean_short_floors else 0
+                        floor(op.operation_id, op.shape, op.shift, bound)
+                else:
+                    floors.append((op.operation_id, op.shape, op.shift))
             else:
-                products[op.operation_id] = op.shape
+                products[op.operation_id] = op.shape if op.contraction is None else op.contraction
         if self.output.scale > 1:
             output = self.output if _periodic is None else _periodic.output
-            floors.append((f"{base}.out.truncate", (*rows, output.coefficients.shape[0]),
-                           output.scale.bit_length() - 1))
+            bound = output.scaled_bound(attended) if self.boolean_short_floors else 0
+            floor(f"{base}.out.truncate", (*rows, output.coefficients.shape[0]), output.scale.bit_length() - 1, bound)
         post = self.before_mlp if _periodic is None else _periodic.before_mlp
         norm("post", post, residual)
+        projection_floors = [] if self.boolean_short_floors else None
         shifts, pairs, gate = network_mlp_schedule(
             self.mlp if _periodic is None else _periodic.mlp, (*rows, post.weight.size),
             hidden_bound=self._mlp_execution_bound(residual, mlp_bound),
             scale=self.attention.scale, prefix=f"{base}.mlp",
             batch_gate_up=self.batch_gate_up, gate_fusion=self.gate_fusion,
+            projection_floors=projection_floors,
         )
-        floors.extend(shifts)
+        projection_bounds = {name: bound for name, _, _, bound in projection_floors or ()}
+        for name, shape, bits in shifts:
+            if name in projection_bounds:
+                floor(name, shape, bits, projection_bounds[name])
+            else:
+                floors.append((name, shape, bits))
         products.update(pairs)
         if gate is not None:
             if lookups is None:
@@ -224,6 +265,8 @@ class NetworkSharedLayer:
             raise SharedMPCError("invalid shared layer batch")
         if type(shared_prefix) is not bool or (shared_prefix and (batch != 2 or plan.capacity < 2 or not prefix)):
             raise SharedMPCError("shared prefix requires two branches and capacity for two tokens")
+        if shared_prefix and plan.attention.contracted_products:
+            raise SharedMPCError("contracted attention requires ordinary KV rows")
         if type(resident_prefix) is not bool or (resident_prefix and not shared_prefix):
             raise SharedMPCError("resident prefix requires shared-prefix execution")
         self.batch = batch

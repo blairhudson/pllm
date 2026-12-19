@@ -15,6 +15,7 @@ from .shared_adaptive import (
     allocate_short_floors,
 )
 from .shared_compact_fss import arithmetic_body_bytes
+from .shared_contraction import MatrixProduct
 from .shared_cycle_wide import CycleLookups
 from .shared_global import GlobalFloorSchedule, _least_keys_for_target
 from .shared_mpc import ExactSessionSlot, ReferenceDealer, SharedMPCError, ring_opening_payload_bytes
@@ -49,6 +50,8 @@ class _Cost:
 
 
 def _product(shape):
+    if isinstance(shape, MatrixProduct):
+        return _Cost(body_bytes=shape.body_bytes, exchanges=1, ring_words=shape.opening_shape[0])
     lanes = prod(shape)
     return _Cost(body_bytes=24 * lanes, exchanges=1, ring_words=2 * lanes)
 
@@ -292,6 +295,9 @@ def _single_opening_vocabulary_quote(
             *((name, shape, True) for name, shape in products.items()),
         )
         for name, shape, multiply in openings:
+            if isinstance(shape, MatrixProduct):
+                elements = max(elements, shape.work_elements)
+                shape, multiply = shape.opening_shape, False
             payload = max(payload, ring_opening_payload_bytes(_QUOTE_SESSION, name, 0, shape, multiply=multiply))
             elements = max(elements, prod(shape))
         floor_slots += len(floors)

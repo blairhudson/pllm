@@ -4,9 +4,34 @@ from dataclasses import replace
 
 from .shared_mlp import FOLDED_PRODUCT_LOOKUP
 from .shared_mpc import SharedMPCError
+from .shared_layer import NormWeightSite
 from .shared_vocabulary_feedback import VocabularyFeedbackPlan
 from .shared_vocabulary_long import prefix_bound_vocabulary_plan, validate_long_vocabulary_plan
 from .shared_vocabulary_norm_tail import _METHODS
+
+
+def boolean_short_floor_vocabulary_plan(
+    plan: VocabularyFeedbackPlan, *, norm_weight_sites: tuple[tuple[int, NormWeightSite], ...] = (),
+) -> VocabularyFeedbackPlan:
+    """Replace eligible public projection floors with exact Boolean carry circuits."""
+    if not isinstance(plan, VocabularyFeedbackPlan) or not plan.vocabulary.single_opening:
+        raise SharedMPCError("short floor circuits require single-opening vocabulary feedback")
+    if type(norm_weight_sites) is not tuple or any(
+        type(site) is not tuple or len(site) != 2
+        or type(site[0]) is not int or not 0 <= site[0] < len(plan.layers) or site[1] not in ("pre", "post")
+        for site in norm_weight_sites
+    ) or len(set(norm_weight_sites)) != len(norm_weight_sites):
+        raise SharedMPCError("short norm floor sites must identify distinct layer and norm pairs")
+    return replace(plan, layers=tuple(
+        replace(
+            layer, boolean_short_floors=True,
+            boolean_norm_weight_floors=tuple(
+                site for site in ("pre", "post")
+                if (index, site) in norm_weight_sites or site in layer.boolean_norm_weight_floors
+            ),
+        )
+        for index, layer in enumerate(plan.layers)
+    ))
 
 
 def transform(

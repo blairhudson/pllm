@@ -63,6 +63,16 @@ def main() -> None:
                         help="use paired score selectors in --boolean-layers")
     parser.add_argument("--carry-scores", action="store_true",
                         help="use carry score selectors in --boolean-layers instead of paired scores")
+    parser.add_argument("--seeded-carry-scores", action="store_true",
+                        help="use seeded carry material for --boolean-layers")
+    parser.add_argument("--contracted-products", action="store_true",
+                        help="use matrix triples for attention products")
+    parser.add_argument("--packed-indexed-keys", action="store_true",
+                        help="compress eligible decoder lookup tables")
+    parser.add_argument("--boolean-short-floors", action="store_true",
+                        help="use exact Boolean carries for short decoder shifts")
+    parser.add_argument("--boolean-norm-weight-site", action="append", nargs=2, metavar=("LAYER", "SITE"),
+                        help="include pre or post RMSNorm weights in --boolean-short-floors; repeat for more sites")
     parser.add_argument("--norm-tail-sites", nargs="+", choices=("pre", "post", "both", "none"),
                         help="joint RMSNorm tail sites per layer; requires --fused-decoder")
     parser.add_argument("--ranked-norm-tails", action="store_true",
@@ -84,6 +94,12 @@ def main() -> None:
     parser.add_argument("--transformed-only", action="store_true",
                         help="skip original WAN arm; still verify against its integer oracle")
     args = parser.parse_args()
+    sites = vars(args).pop("boolean_norm_weight_site")
+    if sites:
+        try:
+            args.boolean_norm_weight_sites = tuple((int(layer), site) for layer, site in sites)
+        except ValueError:
+            parser.error("--boolean-norm-weight-site requires an integer layer and pre or post")
     runs = vars(args).pop("selector_layout")
     if runs:
         layouts = []

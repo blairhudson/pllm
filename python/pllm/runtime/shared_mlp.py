@@ -80,6 +80,29 @@ class SharedMLPWeights:
         object.__setattr__(self, "down_matrix", matrices[2])
 
 
+@dataclass(frozen=True, slots=True)
+class SharedMLPBounds:
+    hidden: int
+    gate: int
+    up: int
+    activation_numerator: int
+    activation: int
+    product: int
+    output: int
+
+    @classmethod
+    def for_weights(cls, weights: SharedMLPWeights, hidden_bound: int, scale: int) -> SharedMLPBounds:
+        gate = weights.gate_matrix.output_bound(hidden_bound)
+        up = weights.up_matrix.output_bound(hidden_bound)
+        numerator = 2 * scale * gate + gate * gate
+        activation = (numerator >> (scale.bit_length() + 1)) + 1
+        product = activation * up
+        return cls(
+            hidden_bound, gate, up, numerator, activation, product,
+            weights.down_matrix.output_bound((product >> (scale.bit_length() - 1)) + 1),
+        )
+
+
 def linearized_gate_projection(
     gate: PublicQuantizedMatrix, hidden_bound: int, scale: int,
 ) -> PublicQuantizedMatrix | None:
@@ -252,6 +275,7 @@ def network_mlp_schedule(
     prefix: str,
     batch_gate_up: bool = False,
     gate_fusion: NetworkGateFusion | None = None,
+    projection_floors: list[tuple[str, tuple[int, ...], int, int]] | None = None,
 ) -> tuple[list[tuple[str, tuple[int, ...], int]], dict[str, tuple[int, ...]], IndexedLookup | None]:
     """Plan one network MLP call, including its optional delivered lookup."""
     shape = _shape(hidden_shape)
@@ -264,24 +288,26 @@ def network_mlp_schedule(
     ):
         raise SharedMPCError("network shared MLP schedule geometry or scales are invalid")
     floors = []
+    def projection(
+        name: str, matrix: PublicQuantizedMatrix, *, bound: int = hidden_bound,
+    ) -> None:
+        if matrix.scale > 1:
+            slot = (f"{prefix}.{name}.truncate", (*shape[:-1], matrix.coefficients.shape[0]),
+                    matrix.scale.bit_length() - 1)
+            floors.append(slot)
+            if projection_floors is not None:
+                projection_floors.append((*slot, matrix.scaled_bound(bound)))
+
     if gate_fusion == CARRY_GATE_FUSION:
         carry = _mlp_carry_plan(
             weights, shape, hidden_bound=hidden_bound, scale=scale, prefix=prefix, batch_gate_up=batch_gate_up,
         )
-        down = weights.down_matrix
-        if down.scale > 1:
-            floors.append((f"{prefix}.down_quantize.truncate", (*shape[:-1], down.coefficients.shape[0]),
-                           down.scale.bit_length() - 1))
+        projection("down_quantize", weights.down_matrix, bound=-(-carry.product_floor.signed_bound // scale))
         return floors, carry.products(prefix), None
 
     lookup, reuse, linearized = _network_gate_plan(
         weights, shape, hidden_bound=hidden_bound, scale=scale, prefix=prefix, method=gate_fusion,
     )
-
-    def projection(name: str, matrix: PublicQuantizedMatrix, count: int = 1) -> None:
-        if matrix.scale > 1:
-            floors.append((f"{prefix}.{name}.truncate", (*shape[:-1], count * matrix.coefficients.shape[0]),
-                           matrix.scale.bit_length() - 1))
 
     # A unit-scale up projection is already local and needs no floor lanes.
     if linearized is not None and batch_gate_up and weights.up_matrix.scale > 1:
@@ -293,7 +319,7 @@ def network_mlp_schedule(
         if reuse.raw_matrix is None:
             projection("up_quantize", weights.up_matrix)
     elif batch_gate_up:
-        projection("gate_up_quantize", weights.gate_matrix, 2)
+        projection("gate_up_quantize", PublicQuantizedMatrix.stack((weights.gate_matrix, weights.up_matrix)))
     else:
         projection("gate_quantize", weights.gate_matrix)
         projection("up_quantize", weights.up_matrix)
@@ -306,7 +332,11 @@ def network_mlp_schedule(
     if not isinstance(lookup, FoldedProductLookup) and (reuse is None or not reuse.fused_product):
         products[f"{prefix}.gate_product"] = intermediate
         floors.append((f"{prefix}.product_truncate", intermediate, bits))
-    projection("down_quantize", weights.down_matrix)
+    if projection_floors is None:
+        projection("down_quantize", weights.down_matrix)
+    else:
+        bounds = SharedMLPBounds.for_weights(weights, hidden_bound, scale)
+        projection("down_quantize", weights.down_matrix, bound=bounds.product // scale + 1)
     return floors, products, lookup
 
 

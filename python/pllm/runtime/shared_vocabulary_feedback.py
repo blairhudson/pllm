@@ -9,9 +9,9 @@ from dataclasses import asdict, dataclass, field, replace
 import numpy as np
 
 from .shared_attention_capacity import check_packed_attention_floors
-from .shared_boolean_comparison import BooleanCarryComparison, BooleanComparisonSchedule
+from .shared_boolean_comparison import BooleanCarryTruncation, BooleanComparisonSchedule, BooleanSlot
 from .shared_embedding_precompute import _PublicEmbeddingPrecompute
-from .shared_indexed import IndexedLookup, IndexedLookupSchedule
+from .shared_indexed import IndexedLookup, IndexedLookupSchedule, compress_indexed_lookup
 from .shared_layer import NetworkSharedLayer, SharedLayerPlan
 from .shared_mpc import SharedMPCError, SharedTensor
 from .shared_output import SharedOutputHeadParty, TokenShare
@@ -23,7 +23,7 @@ from .shared_vocabulary_compare import FastVocabularyInventory, VocabularyCompar
 from .shared_vocabulary_split import verify_split_comparison_bound
 
 
-_LookupSlot = IndexedLookup | ScoreFloorFusion | BooleanCarryComparison
+_LookupSlot = IndexedLookup | ScoreFloorFusion | BooleanSlot
 _LookupStages = tuple[tuple[_LookupSlot, ...], ...]
 
 
@@ -35,6 +35,7 @@ class VocabularyFeedbackPlan:
     decisions: int
     precompute_embeddings: bool = False
     packed_attention_values: bool = field(default=False, kw_only=True)
+    packed_indexed_keys: bool = field(default=False, kw_only=True)
     _continued_selection: PrivateVocabularyPlan | None = field(init=False, default=None, repr=False)
     _projection_fingerprint: str | None = field(init=False, default=None, repr=False)
     _public_binding: tuple[str, str, _LookupStages] | None = field(init=False, default=None, repr=False)
@@ -46,6 +47,13 @@ class VocabularyFeedbackPlan:
             raise SharedMPCError("vocabulary feedback needs at least one shared layer")
         if not isinstance(self.vocabulary, PrivateVocabularyPlan):
             raise SharedMPCError("vocabulary feedback needs a private vocabulary plan")
+        if type(self.packed_indexed_keys) is not bool or (
+            not self.vocabulary.single_opening
+            and (self.packed_indexed_keys or any(
+                layer.boolean_short_floors or layer.boolean_norm_weight_floors for layer in self.layers
+            ))
+        ):
+            raise SharedMPCError("packed indexed keys and Boolean floors require single-opening vocabulary delivery")
         if self.vocabulary.projected_embeddings is not None:
             raise SharedMPCError("vocabulary feedback must derive projections from its first layer")
         if type(self.precompute_embeddings) is not bool or (
@@ -96,12 +104,22 @@ class VocabularyFeedbackPlan:
 
     def graph(self) -> str:
         """Canonical public execution graph for the peer commitment."""
-        fields = dict(layers=tuple(asdict(layer) for layer in self.layers), vocabulary=self.vocabulary.graph_fields(),
+        layers = tuple(asdict(layer) for layer in self.layers)
+        for layer in layers:
+            if not layer["boolean_short_floors"]:
+                del layer["boolean_short_floors"]
+            if not layer.get("boolean_norm_weight_floors"):
+                layer.pop("boolean_norm_weight_floors", None)
+            if not layer["attention"]["contracted_products"]:
+                del layer["attention"]["contracted_products"]
+        fields = dict(layers=layers, vocabulary=self.vocabulary.graph_fields(),
                       head_weight=self.head_weight, decisions=self.decisions)
         if self._projection_fingerprint is not None:
             fields["embedding_precompute"] = self._projection_fingerprint
         if self.packed_attention_values:
             fields["packed_attention_values"] = "packed_split_two_exchange"
+        if self.packed_indexed_keys:
+            fields["packed_indexed_keys"] = True
         return json.dumps(
             ["pllm.private_vocabulary_feedback.v1", fields],
             sort_keys=True, separators=(",", ":"), default=np.ndarray.tolist,
@@ -121,7 +139,7 @@ class VocabularyFeedbackPlan:
             return cached[1], cached[2]
         lookups = []
         self.schedule(lookups=lookups)
-        boolean = tuple(tuple(slot for slot in stage if isinstance(slot, BooleanCarryComparison)) for stage in lookups)
+        boolean = tuple(tuple(slot for slot in stage if isinstance(slot, BooleanSlot)) for stage in lookups)
         fusion = tuple(tuple(slot for slot in stage if isinstance(slot, ScoreFloorFusion)) for stage in lookups)
         indexed = tuple(tuple(slot for slot in stage if isinstance(slot, IndexedLookup)) for stage in lookups)
         # Match dealer binding order: Boolean, score, then indexed material.
@@ -142,7 +160,7 @@ class VocabularyFeedbackPlan:
         for start in range(self.decisions):
             stop = start + 1
             floors, products = [], {}
-            layer_lookups: list[IndexedLookup | ScoreFloorFusion] = []
+            layer_lookups: list[_LookupSlot] = []
             for index, layer in enumerate(self.layers):
                 shifts, pairs = layer.schedule(
                     f"layer{index}", start, stop,
@@ -153,6 +171,10 @@ class VocabularyFeedbackPlan:
                 products.update(pairs)
             if not self.vocabulary.single_opening and any(isinstance(slot, ScoreFloorFusion) for slot in layer_lookups):
                 raise SharedMPCError("serial score fusion requires single-opening vocabulary delivery")
+            if self.packed_indexed_keys:
+                layer_lookups = [
+                    compress_indexed_lookup(slot) if isinstance(slot, IndexedLookup) else slot for slot in layer_lookups
+                ]
             selector = self._selector(stop)
             operation = f"vocabulary.{stop}"
             shifts, pairs = selector.schedule(operation)
@@ -223,6 +245,8 @@ class NetworkVocabularyFeedback:
                         party.score_fusion.check(slot)
                     elif isinstance(slot, IndexedLookup):
                         party.check_indexed_lookup(slot)
+                    elif isinstance(slot, BooleanCarryTruncation):
+                        slot.check(party)
             if plan.vocabulary.algorithm == "radix_fss" and not plan.vocabulary.single_opening:
                 source = party.preprocessing
                 if not isinstance(source, FastVocabularyInventory):

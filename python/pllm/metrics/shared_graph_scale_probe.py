@@ -25,6 +25,7 @@ from pllm.runtime.shared_vocabulary_feedback import VocabularyFeedbackPlan
 
 from .shared_context_probe import reuse_prefix_attention
 from .shared_cycle_probe import _measure_cycles
+from .shared_layer_probe import _ring_words
 from .shared_norm_scale_probe import norm_scale_fixture
 from .shared_sustained_probe import sustained_oracle
 from .shared_vocabulary_probe import measure_vocabulary_feedback, measure_vocabulary_selection
@@ -214,10 +215,6 @@ def _verify_binary_quote(result, quote, issued):
         if ([s["dependent_duplex_rounds"] for s in steps] != allocated["exchanges_by_step"]
                 or sum(_ring_words(s["material_per_party"]) for s in steps) != total["ring_words"]):
             raise SharedMPCError("binary graph execution differs from quoted exchanges")
-
-
-def _ring_words(material):
-    return material["masks"] + 2 * (material["core_triples"] + material["carry_triples"])
 
 
 async def _binary_measurements(link, profiles, transform, include_integrated, cycles, native_threads):

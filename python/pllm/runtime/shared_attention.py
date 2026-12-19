@@ -8,6 +8,7 @@ from .shared_attention_bounds import score_coefficient
 from .shared_attention_capacity import SerialAttentionProbability
 from .shared_attention_group import _EqualFeedbackAttentionGroup
 from .shared_attention_reuse import PREFIX_ROWS, PrefixAttentionRows
+from .shared_contraction import MatrixProduct, multiply_matrix
 from .shared_indexed import IndexedLookup, IntervalIndexedLookup
 from .shared_lookup_compact import _PublicFeedbackScores
 from .shared_mpc import PublicQuantizedMatrix, SharedMPCError, SharedTensor, _bounded_elements
@@ -134,10 +135,12 @@ SCORE_FUSION_ENCODINGS = ("interval", *_FEEDBACK_ENCODINGS.values(), *_FEEDBACK_
 _SERIAL_BOOLEAN_ENCODING = "boolean_serial"
 _SERIAL_PAIRED_ENCODING = "boolean_paired_serial"
 _SERIAL_CARRY_ENCODING = "boolean_carry_serial"
+_SERIAL_SEEDED_CARRY_ENCODING = "serial_seeded_carry_selectors"
 _SERIAL_SCORE_ENCODINGS = {
     _SERIAL_BOOLEAN_ENCODING: "boolean_selectors",
     _SERIAL_PAIRED_ENCODING: "boolean_paired_selectors",
     _SERIAL_CARRY_ENCODING: "boolean_carry_selectors",
+    _SERIAL_SEEDED_CARRY_ENCODING: "boolean_seeded_carry_selectors",
 }
 
 
@@ -255,6 +258,16 @@ def _key_rows(values: np.ndarray, start: int, stop: int, shape: tuple[int, ...])
     return np.broadcast_to(values[..., start:stop, :], shape)
 
 
+def _attention_product(
+    score_shape: tuple[int, ...], kv_heads: int, width: int, *, scores: bool,
+) -> MatrixProduct:
+    batch, query_heads, query_tokens, key_tokens = score_shape
+    # The matrix rows contain all query rows from the KV head's query group.
+    rows = query_heads // kv_heads * query_tokens
+    contracted, columns = (width, key_tokens) if scores else (key_tokens, width)
+    return MatrixProduct((batch, kv_heads), rows, contracted, columns)
+
+
 class NetworkSharedAttention:
     """Causal polynomial attention that never opens scores or KV state."""
 
@@ -273,6 +286,7 @@ class NetworkSharedAttention:
         fused_raw_bound: int | None = None,
         score_fusion_encoding: str = "interval",
         probability_method: str = "floor",
+        contracted_products: bool = False,
         _compact_indexed: bool = False,
         _public_feedback_scores: _PublicFeedbackScores | None = None,
         _prune_certified_qk: bool = False,
@@ -289,6 +303,10 @@ class NetworkSharedAttention:
             raise ValueError("attention key tile size is invalid")
         if type(reduced_rounds) is not bool:
             raise ValueError("attention reduced_rounds must be a boolean")
+        if type(contracted_products) is not bool or (
+            contracted_products and party.truncation_method == "probabilistic"
+        ):
+            raise SharedMPCError("contracted attention requires exact truncation")
         _validate_reciprocal_method(reciprocal_method, reciprocal_iterations)
         _validate_score_method(score_method)
         _validate_probability_method(probability_method, reciprocal_method, score_method, score_fusion_encoding)
@@ -320,6 +338,7 @@ class NetworkSharedAttention:
         self.fused_raw_bound = fused_raw_bound
         self.score_fusion_encoding = score_fusion_encoding
         self.probability_method = probability_method
+        self.contracted_products = contracted_products
         self._compact_indexed = _compact_indexed
         self._public_feedback_scores = _public_feedback_scores
         self._prune_certified_qk = _prune_certified_qk
@@ -364,6 +383,8 @@ class NetworkSharedAttention:
             or self.party.truncation_method == "probabilistic"
         ):
             raise SharedMPCError("reused prefix attention requires its three-row geometry and exact truncation")
+        if self.contracted_products and prefix_rows is not None:
+            raise SharedMPCError("contracted attention requires ordinary KV rows")
         if key_tokens > self.probability_scale:
             raise SharedMPCError("attention context exceeds probability precision")
         kv_heads = key.shape[1]
@@ -434,13 +455,10 @@ class NetworkSharedAttention:
                     self.party.check_indexed_lookup(lookup.lookup if isinstance(lookup, IndexedProbability) else lookup)
             else:
                 lookup.check_peer(self.party, f"{self.prefix}.inverse_lookup")
-        if heads != kv_heads:
+        if heads != kv_heads and not self.contracted_products:
             repeats = heads // kv_heads
             key = _local_tensor(
                 key, f"{self.prefix}.key_groups", np.repeat(key.values, repeats, axis=1)
-            )
-            value = _local_tensor(
-                value, f"{self.prefix}.value_groups", np.repeat(value.values, repeats, axis=1)
             )
         runtime = self.party.runtime
         bits = self.scale.bit_length() - 1
@@ -451,6 +469,14 @@ class NetworkSharedAttention:
         score_chunks = []
         for index, start in enumerate(range(0, qk_columns, self.key_tile_size)):
             stop = min(start + self.key_tile_size, qk_columns)
+            if self.contracted_products:
+                shape = (batch, heads, query_tokens, stop - start)
+                spec = _attention_product(shape, kv_heads, width, scores=True)
+                query_rows = _local_tensor(query, query.tensor_id, query.values.reshape(spec.left_shape))
+                key_rows = _local_tensor(key, key.tensor_id, key.values[..., start:stop, :].swapaxes(-1, -2))
+                score = await multiply_matrix(self.party, query_rows, key_rows, f"{self.prefix}.qk.{index}", spec)
+                score_chunks.append(score.values.reshape(shape))
+                continue
             q_values = np.broadcast_to(
                 query.values[:, :, :, None, :],
                 (batch, heads, query_tokens, stop - start, width),
@@ -461,11 +487,11 @@ class NetworkSharedAttention:
             operation = (prefix_rows.prompt_qk_operation(self.prefix) if self._prune_certified_qk
                          else f"{self.prefix}.qk.{index}")
             products = await self.party.multiply(q_expanded, k_expanded, operation)
-            score_chunks.append(runtime.sum_axis(products, -1, f"{self.prefix}.score_sum.{index}"))
+            score_chunks.append(runtime.sum_axis(products, -1, f"{self.prefix}.score_sum.{index}").values)
         scores = _local_tensor(
             query,
             f"{self.prefix}.score_sum",
-            np.concatenate([chunk.values for chunk in score_chunks], axis=-1),
+            np.concatenate(score_chunks, axis=-1),
         )
         active = None if prefix_rows is None else prefix_rows.active()
         equal_group = None
@@ -569,15 +595,23 @@ class NetworkSharedAttention:
         probability_bits = self.probability_scale.bit_length() - 1
         key_tokens, width = value.shape[-2:]
         if isinstance(lookup, SerialAttentionProbability) and lookup.lookup is None:
-            return await lookup.singleton_value(self.party, value, selectors, kv_heads=kv_heads, value_bound=value_bound)
+            return await lookup.singleton_value(self.party, value, selectors, value_bound=value_bound)
         denominator_terms = exponential
+        if not self.contracted_products and exponential.shape[1] != kv_heads:
+            value = _local_tensor(
+                value, f"{self.prefix}.value_groups", np.repeat(value.values, exponential.shape[1] // kv_heads, axis=1)
+            )
         if equal_group is not None:
             denominator_terms = runtime.mul_public_tensor(
                 exponential, equal_group.multiplicities(), f"{self.prefix}.denominator_terms",
             )
         denominator = runtime.sum_axis(denominator_terms, -1, f"{self.prefix}.denominator", keepdims=True)
         inverse_bound = 2 * self.probability_scale + 2
-        if isinstance(lookup, (IndexedProbability, SerialAttentionProbability)):
+        if isinstance(lookup, SerialAttentionProbability):
+            probability = await lookup.evaluate(
+                self.party, denominator, selectors, contracted=self.contracted_products,
+            )
+        elif isinstance(lookup, IndexedProbability):
             probability = await lookup.evaluate(self.party, denominator, selectors)
         else:
             if lookup is None:
@@ -601,21 +635,29 @@ class NetworkSharedAttention:
         weighted = None
         for index, start in enumerate(range(0, value.shape[-2], self.key_tile_size)):
             stop = min(start + self.key_tile_size, value.shape[-2])
-            probability_values = np.broadcast_to(
-                probability.values[..., start:stop, None],
-                (*probability.shape[:-1], stop - start, width),
-            )
-            value_values = _key_rows(value.values, start, stop, probability_values.shape)
-            probability_expanded = _local_tensor(
-                probability, f"{self.prefix}.probability_expanded.{index}", probability_values
-            )
-            value_expanded = _local_tensor(
-                value, f"{self.prefix}.value_expanded.{index}", value_values
-            )
-            product = await self.party.multiply(
-                probability_expanded, value_expanded, f"{self.prefix}.value.{index}"
-            )
-            partial = runtime.sum_axis(product, -2, f"{self.prefix}.value_sum.{index}")
+            operation = f"{self.prefix}.value.{index}"
+            if self.contracted_products:
+                spec = _attention_product((*probability.shape[:-1], stop - start), kv_heads, width, scores=False)
+                rows = _local_tensor(probability, probability.tensor_id,
+                                     probability.values[..., start:stop].reshape(spec.left_shape))
+                tile = _local_tensor(value, value.tensor_id, value.values[..., start:stop, :])
+                product = await multiply_matrix(self.party, rows, tile, operation, spec)
+                partial = _local_tensor(product, product.tensor_id,
+                                        product.values.reshape(*probability.shape[:-1], width))
+            else:
+                probability_values = np.broadcast_to(
+                    probability.values[..., start:stop, None],
+                    (*probability.shape[:-1], stop - start, width),
+                )
+                value_values = _key_rows(value.values, start, stop, probability_values.shape)
+                probability_expanded = _local_tensor(
+                    probability, f"{self.prefix}.probability_expanded.{index}", probability_values
+                )
+                value_expanded = _local_tensor(
+                    value, f"{self.prefix}.value_expanded.{index}", value_values
+                )
+                product = await self.party.multiply(probability_expanded, value_expanded, operation)
+                partial = runtime.sum_axis(product, -2, f"{self.prefix}.value_sum.{index}")
             weighted = (
                 partial
                 if weighted is None
@@ -712,6 +754,7 @@ class SharedAttentionOperation:
     shift: int = 0  # Zero without a lookup means a Beaver multiplication.
     indexed: IndexedLookup | None = None
     fusion: ScoreFloorFusion | None = None
+    contraction: MatrixProduct | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -732,6 +775,7 @@ class SharedKVAttentionPlan:
     score_fusion_encoding: str = field(default="interval", kw_only=True)
     probability_method: str = field(default="floor", kw_only=True)
     compact_qkv: bool = field(default=False, kw_only=True)
+    contracted_products: bool = field(default=False, kw_only=True)
 
     def __post_init__(self) -> None:
         if (
@@ -747,6 +791,7 @@ class SharedKVAttentionPlan:
             or self.reciprocal_iterations < 1 or not 1 <= self.key_tile_size <= 4096
             or type(self.reduced_rounds) is not bool
             or type(self.compact_qkv) is not bool
+            or type(self.contracted_products) is not bool
         ):
             raise ValueError("shared KV attention schedule is invalid")
         _validate_reciprocal_method(self.reciprocal_method, self.reciprocal_iterations)
@@ -806,6 +851,8 @@ class SharedKVAttentionPlan:
             raise ValueError("shared attention step geometry is invalid")
         if type(reuse_attention) is not bool or (reuse_attention and (batch, query_tokens) != (2, 2)):
             raise ValueError("attention reuse requires two rows and two branches")
+        if self.contracted_products and reuse_attention:
+            raise SharedMPCError("contracted attention requires ordinary KV rows")
         base = f"{prefix}.{key_tokens}"
         score = (batch, self.query_heads, query_tokens, key_tokens)
         prefix_rows = PrefixAttentionRows(key_tokens) if reuse_attention else None
@@ -856,15 +903,22 @@ class SharedKVAttentionPlan:
                 f"{base}.qkv.truncate", (*rows, self.projection.coefficients.shape[0]), projection_bits,
             ))
 
-        def append(name: str, shape: tuple[int, ...], shift: int = 0) -> None:
-            operations.append(SharedAttentionOperation(f"{base}.attention.{name}", shape, shift))
+        def append(name: str, shape: tuple[int, ...], shift: int = 0, *, contraction=None) -> None:
+            operations.append(SharedAttentionOperation(f"{base}.attention.{name}", shape, shift, contraction=contraction))
+
+        def append_product(name: str, tile: tuple[int, ...], *, scores: bool) -> None:
+            contraction = (
+                _attention_product(tile[:-1], self.kv_heads, self.width, scores=scores)
+                if self.contracted_products else None
+            )
+            append(name, tile, contraction=contraction)
 
         tiles = tuple(
             (*score[:-1], min(self.key_tile_size, key_tokens - start), self.width)
             for start in range(0, key_tokens, self.key_tile_size)
         )
         for index, tile in enumerate(tiles):
-            append(f"qk.{index}", tile)
+            append_product(f"qk.{index}", tile, scores=True)
         if self.score_method == "fusion":
             encoding = self.score_encoding_for(key_tokens)
             if not reuse_attention and not serial_probability and (
@@ -904,7 +958,10 @@ class SharedKVAttentionPlan:
             indexed = probability.lookup
             operations.append(SharedAttentionOperation(indexed.operation_id, indexed.shape, indexed=indexed))
             if probability.selection_shape is not None:
-                operations.append(SharedAttentionOperation(probability.selection_operation, probability.selection_shape))
+                operations.append(SharedAttentionOperation(
+                    probability.selection_operation, probability.selection_shape,
+                    contraction=probability.selection_contraction if self.contracted_products else None,
+                ))
         elif self.probability_method == "indexed_vector":
             vector = IndexedProbability.from_reciprocal(
                 lookup, alphabet=slot.score_alphabet, prefix=f"{base}.attention", positions=prefix_rows,
@@ -940,7 +997,7 @@ class SharedKVAttentionPlan:
             append("probability", score)
             append("probability_truncate", score, bits)
         for index, tile in enumerate(tiles):
-            append(f"value.{index}", tile)
+            append_product(f"value.{index}", tile, scores=False)
         append("value_truncate", (*score[:-1], self.width), probability_bits)
         return tuple(operations)
 
@@ -964,6 +1021,8 @@ class NetworkSharedKVAttention:
             raise SharedMPCError(f"attention {plan.score_method} requires exact truncation")
         if plan.reciprocal_method != "newton" and party.truncation_method == "probabilistic":
             raise SharedMPCError("attention reciprocal lookup requires exact truncation")
+        if plan.contracted_products and party.truncation_method == "probabilistic":
+            raise SharedMPCError("contracted attention requires exact truncation")
         self.party = party
         self.plan = plan
         self.prefix = prefix
@@ -1078,6 +1137,7 @@ class NetworkSharedKVAttention:
                 fused_raw_bound=plan.fused_raw_bound(hidden_bound, self._kv_hidden_bound) if serial_probability else None,
                 score_fusion_encoding=plan.score_encoding_for(stop),
                 probability_method=plan.probability_method,
+                contracted_products=plan.contracted_products,
             )
             output = await attention.run(
                 query, *self._cache.tensors(),

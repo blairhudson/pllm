@@ -7,12 +7,16 @@ from .shared_mpc import SharedMPCError
 from .shared_vocabulary_feedback import VocabularyFeedbackPlan
 
 
-def width_vocabulary_plan(plan: VocabularyFeedbackPlan, *, batch_folded_gates: bool = False) -> VocabularyFeedbackPlan:
+def width_vocabulary_plan(
+    plan: VocabularyFeedbackPlan, *, batch_folded_gates: bool = False, validate: bool = True,
+) -> VocabularyFeedbackPlan:
     """Reduce eligible decoder floors after fusion and embedding precomputation.
 
     Eligibility uses only admitted layer bounds and public weights. The input
     plan retains its full head, layers, and original vocabulary IDs.
     """
+    if type(validate) is not bool:
+        raise SharedMPCError("decoder width validation option must be boolean")
     if not isinstance(plan, VocabularyFeedbackPlan) or not plan.precompute_embeddings:
         raise SharedMPCError("vocabulary width reductions require precomputed embeddings")
     layers = []
@@ -27,5 +31,6 @@ def width_vocabulary_plan(plan: VocabularyFeedbackPlan, *, batch_folded_gates: b
             layer = replace(layer, gate_fusion="linearized_projection", batch_gate_up=batch)
         layers.append(layer)
     reduced = replace(plan, layers=tuple(layers))
-    reduced.graph_fingerprint()
+    if validate:
+        reduced.graph_fingerprint()
     return reduced

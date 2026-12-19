@@ -2,17 +2,18 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from math import prod
-from typing import Sequence
+from typing import Sequence, overload
 
 import numpy as np
 
 from .shared_carry import carry_tree_schedule
+from .shared_contraction import MatrixProduct, MatrixTripleShare
 from .shared_dpf import DpfReferenceError, pack_bit_shares, unpack_bit_shares
 from .shared_dpf_native import prepare_point_keys
 from .shared_indexed import IndexedLookup, IndexedPartyInventory
 from .shared_score_fusion import ScoreFusionInventory, ScoreFusionParty
 from .shared_mlp import (
-    CARRY_GATE_FUSION, FoldedProductLookup, NetworkGateFusion, SharedMLPWeights, _network_gate_plan,
+    CARRY_GATE_FUSION, FoldedProductLookup, NetworkGateFusion, SharedMLPBounds, SharedMLPWeights, _network_gate_plan,
     batched_linearized_projection,
 )
 from .shared_mpc import (
@@ -47,7 +48,7 @@ class LocalPreprocessingInventory(PreprocessingSource):
         self.session_id = session_id
         self.party = party
         self.capacity = capacity
-        self._triples: dict[str, BeaverTripleShare] = {}
+        self._triples: dict[str, BeaverTripleShare | MatrixTripleShare] = {}
         self._masks: dict[str, TruncationMaskShare] = {}
         self._exact_masks: dict[str, ExactTruncationMaskShare] = {}
         self._fss_masks: dict[str, FssTruncationMaskShare] = {}
@@ -81,10 +82,12 @@ class LocalPreprocessingInventory(PreprocessingSource):
         self.capacity += fusion.remaining
         self.fusion = fusion
 
-    def add_triple(self, operation_id: str, triple: BeaverTripleShare) -> None:
+    def add_triple(self, operation_id: str, triple: BeaverTripleShare | MatrixTripleShare) -> None:
         self._require_space(operation_id)
         if triple.session_id != self.session_id or triple.party != self.party:
             raise SharedMPCError("preprocessing triple belongs to another party or session")
+        if isinstance(triple, MatrixTripleShare) and triple.triple_id != operation_id:
+            raise SharedMPCError("matrix triple differs from its operation ID")
         self._triples[operation_id] = triple
 
     def add_truncation(self, operation_id: str, mask: TruncationMaskShare) -> None:
@@ -186,18 +189,46 @@ class LocalPreprocessingInventory(PreprocessingSource):
         self._fss_key_bytes -= mask.key_bytes
         return mask
 
+    def preflight_matrix_multiplication(
+        self, session_id: str, operation_id: str, spec: MatrixProduct, party: int,
+    ) -> None:
+        self._require_identity(session_id, party)
+        self.require_active()
+        self._check_matrix_triple(operation_id, spec, self._triples.get(operation_id))
+
+    def _check_matrix_triple(
+        self, operation_id: str, spec: MatrixProduct, triple: BeaverTripleShare | MatrixTripleShare | None,
+    ) -> MatrixTripleShare:
+        if not isinstance(triple, MatrixTripleShare) or (
+            triple.session_id, triple.triple_id, triple.party, triple.spec
+        ) != (self.session_id, operation_id, self.party, spec):
+            raise SharedMPCError("matching matrix triple is unavailable or consumed")
+        return triple
+
+    @overload
+    def take_multiplication(
+        self, session_id: str, operation_id: str, shape: Sequence[int], party: int,
+    ) -> BeaverTripleShare: ...
+
+    @overload
+    def take_multiplication(
+        self, session_id: str, operation_id: str, shape: MatrixProduct, party: int,
+    ) -> MatrixTripleShare: ...
+
     def take_multiplication(
         self,
         session_id: str,
         operation_id: str,
-        shape: Sequence[int],
+        shape: Sequence[int] | MatrixProduct,
         party: int,
-    ) -> BeaverTripleShare:
+    ) -> BeaverTripleShare | MatrixTripleShare:
         self._require_identity(session_id, party)
         triple = self._triples.pop(operation_id, None)
+        if isinstance(shape, MatrixProduct):
+            return self._check_matrix_triple(operation_id, shape, triple)
         if triple is None:
             raise SharedMPCError("multiplication preprocessing is unavailable or consumed")
-        if triple.a.shape != tuple(shape):
+        if not isinstance(triple, BeaverTripleShare) or triple.shape != tuple(shape):
             raise SharedMPCError("multiplication preprocessing shape mismatch")
         return triple
 
@@ -358,15 +389,36 @@ class SharedComputeParty:
             or source.schedule_digest != peer.state.commitment.schedule_digest
         ):
             raise SharedMPCError("indexed lookup lacks a peer-bound party inventory")
+        bound_slot = source.bound_slot(slot)
         if (
-            slot.elements > self.max_opening_elements
+            bound_slot.elements > self.max_opening_elements
             or ring_opening_payload_bytes(
-                runtime.session_id, slot.operation_id, runtime.party, slot.shape, multiply=False,
+                runtime.session_id, bound_slot.operation_id, runtime.party, bound_slot.shape, multiply=False,
             ) > peer.max_payload_bytes
+            or (bound_slot.conversion_bits + 7) // 8 > peer.max_payload_bytes
         ):
             raise SharedMPCError("indexed lookup exceeds peer opening limit")
         source.check(slot)
         return source
+
+    def check_matrix_product(self, operation_id: str, spec: MatrixProduct) -> LocalPreprocessingInventory:
+        runtime, peer, stock = self.runtime, self.peer, self.preprocessing
+        if not isinstance(stock, LocalPreprocessingInventory) or self.truncation_method == "probabilistic":
+            raise SharedMPCError("matrix multiplication requires peer-bound exact material")
+        admission, commitment = stock.exact_admission, peer.state.commitment
+        if admission is None or (admission.session_id, admission.graph_digest, admission.schedule_digest) != (
+            runtime.session_id, commitment.graph_fingerprint, commitment.schedule_digest,
+        ):
+            raise SharedMPCError("matrix multiplication requires peer-bound exact material")
+        if (
+            max(spec.work_elements, prod(spec.opening_shape)) > self.max_opening_elements
+            or ring_opening_payload_bytes(
+                runtime.session_id, operation_id, runtime.party, spec.opening_shape, multiply=False,
+            ) > peer.max_payload_bytes
+        ):
+            raise SharedMPCError("matrix multiplication exceeds peer opening limits")
+        stock.preflight_matrix_multiplication(runtime.session_id, operation_id, spec, runtime.party)
+        return stock
 
     async def lookup_indexed(self, value: SharedTensor, slot: IndexedLookup) -> SharedTensor:
         """Exchange only an index masked in each public row's power-of-two domain."""
@@ -376,6 +428,7 @@ class SharedComputeParty:
             if (value.shape, value.scale) != (slot.shape, slot.input_scale):
                 raise SharedMPCError("indexed lookup input differs from admitted geometry or scale")
             source = self.check_indexed_lookup(slot)
+            slot = source.bound_slot(slot)
             await peer.handshake()
             share = source.take(slot)
             runtime.burn_indexed_lookup(slot.operation_id)
@@ -399,7 +452,17 @@ class SharedComputeParty:
             ):
                 raise SharedMPCError("indexed lookup opening differs from admitted geometry or domain")
             index = (local + opening.value) & masks
-            result = share.evaluate(slot, runtime.party, index)
+
+            async def exchange_bits(payload: bytes) -> bytes:
+                runtime.stats.uploaded_bytes += len(payload)
+                remote_bits = await peer.exchange("lookup.indexed.bit", slot.frame_operations[-1], payload)
+                source.require_active()
+                if peer.state.status is not SessionStatus.ACTIVE:
+                    raise SharedMPCError("indexed lookup peer session is inactive")
+                runtime.stats.downloaded_bytes += len(remote_bits)
+                return remote_bits
+
+            result = await share.evaluate_online(slot, runtime.party, index, exchange_bits)
             if result.shape != slot.output_shape:
                 raise SharedMPCError("indexed lookup output differs from the admitted geometry")
             source.require_active()
@@ -771,29 +834,6 @@ class SharedComputeParty:
             signed_bound=scaled_bound,
         )
         return result, matrix.output_bound(signed_bound)
-
-
-@dataclass(frozen=True, slots=True)
-class SharedMLPBounds:
-    hidden: int
-    gate: int
-    up: int
-    activation_numerator: int
-    activation: int
-    product: int
-    output: int
-
-    @classmethod
-    def for_weights(cls, weights: SharedMLPWeights, hidden_bound: int, scale: int) -> SharedMLPBounds:
-        gate = weights.gate_matrix.output_bound(hidden_bound)
-        up = weights.up_matrix.output_bound(hidden_bound)
-        numerator = 2 * scale * gate + gate * gate
-        activation = (numerator >> (scale.bit_length() + 1)) + 1
-        product = activation * up
-        return cls(
-            hidden_bound, gate, up, numerator, activation, product,
-            weights.down_matrix.output_bound((product >> (scale.bit_length() - 1)) + 1),
-        )
 
 
 class NetworkSharedMLP:

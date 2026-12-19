@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 
+from .shared_contraction import MatrixProduct, multiply_matrix
 from .shared_indexed import IndexedLookup, IndexedTableRow, IntervalIndexedLookup
 from .shared_mpc import SharedMPCError, SharedTensor, _bounded_elements
 from .shared_reciprocal import check_signed_gap
@@ -133,8 +134,17 @@ class SerialAttentionProbability:
         steps = len(self.lookup.additional_columns)
         return (*self.score_shape, steps) if steps else None
 
+    @property
+    def selection_contraction(self) -> MatrixProduct | None:
+        shape = self.selection_shape
+        if shape is None:
+            return None
+        batch, heads, queries, keys, steps = shape
+        return MatrixProduct((batch, heads), queries * keys, steps, 1)
+
     async def evaluate(
-        self, party: SharedComputeParty, denominator: SharedTensor, selectors: SharedTensor | None,
+        self, party: SharedComputeParty, denominator: SharedTensor, selectors: SharedTensor | None, *,
+        contracted: bool = False,
     ) -> SharedTensor:
         assert self.lookup is not None
         shape = self.selection_shape
@@ -142,7 +152,20 @@ class SerialAttentionProbability:
             self._check_selectors(party, selectors, shape)
         vector = await party.lookup_indexed(denominator, self.lookup)
         values = np.broadcast_to(vector.values[..., :1], self.score_shape).copy()
-        if shape is not None:
+        if shape is not None and contracted:
+            spec = self.selection_contraction
+            assert spec is not None and selectors is not None
+            thresholds = SharedTensor(
+                selectors.session_id, selectors.tensor_id, selectors.party,
+                selectors.values.reshape(spec.left_shape), 1,
+            )
+            deltas = SharedTensor(
+                vector.session_id, f"{self.prefix}.probability_steps", vector.party,
+                np.ascontiguousarray(vector.values[..., 1:].reshape(spec.right_shape)), vector.scale,
+            )
+            selected = await multiply_matrix(party, thresholds, deltas, self.selection_operation, spec)
+            values += selected.values.reshape(self.score_shape)
+        elif shape is not None:
             steps = SharedTensor(
                 vector.session_id, f"{self.prefix}.probability_steps", vector.party,
                 np.ascontiguousarray(np.broadcast_to(vector.values[..., None, 1:], shape)), vector.scale,
@@ -162,10 +185,11 @@ class SerialAttentionProbability:
 
     async def singleton_value(
         self, party: SharedComputeParty, value: SharedTensor, selectors: SharedTensor | None, *,
-        kv_heads: int, value_bound: int,
+        value_bound: int,
     ) -> SharedTensor:
         """floor((P-d)*V/P) = V - d*[V>0] for d in {0,1}, |V| < P."""
         runtime = party.runtime
+        kv_heads = value.shape[1]
         repeats = self.score_shape[1] // kv_heads
         (sign_name, _, bits), (correct_name, value_shape, _) = self.singleton_schedule(
             kv_heads=kv_heads, width=value.shape[-1], value_bound=value_bound,
@@ -179,8 +203,7 @@ class SerialAttentionProbability:
         if runtime.party == 0:
             deficit += np.uint64(base)
         unique = SharedTensor(
-            value.session_id, f"{sign_name}.input", value.party,
-            np.ascontiguousarray(value.values[:, ::repeats]), 1 << bits,
+            value.session_id, f"{sign_name}.input", value.party, value.values, 1 << bits,
         )
         below = runtime.add_public(unique, -1, f"{sign_name}.below")
         sign = await party.truncate(below, sign_name, bits=bits, signed_bound=value_bound + 1)
@@ -196,6 +219,10 @@ class SerialAttentionProbability:
         correction = await party.multiply(positive, defect, correct_name)
         correction = runtime.reinterpret_scale(correction, value.scale, f"{correct_name}.scaled")
         negative = runtime.mul_public(correction, -1, f"{correct_name}.negative")
+        if repeats > 1:
+            value = SharedTensor(
+                value.session_id, value.tensor_id, value.party, np.repeat(value.values, repeats, axis=1), value.scale,
+            )
         return runtime.add(value, negative, f"{self.prefix}.value")
 
     @staticmethod

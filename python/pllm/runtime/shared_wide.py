@@ -35,6 +35,7 @@ from .shared_compact_fss import (
     issue_packed_masks,
     packed_point_key_bytes,
 )
+from .shared_contraction import MatrixProduct
 from .shared_dpf import (
     DpfReferenceError,
     PointKeyDealer,
@@ -484,7 +485,7 @@ def prepare_wide_session(
     session_id: str,
     graph_digest: str,
     slots: Sequence[ExactSessionSlot],
-    core: Mapping[str, tuple[int, ...]],
+    core: Mapping[str, tuple[int, ...] | MatrixProduct],
     *,
     opened_element_budget: int = 16_384,
     max_key_bytes_per_party: int = 2 << 20,
@@ -509,7 +510,7 @@ def prepare_wide_session(
 def prepare_wide_steps(
     session_id: str,
     graph_digest: str,
-    stages: Sequence[tuple[Sequence[ExactSessionSlot], Mapping[str, tuple[int, ...]]]],
+    stages: Sequence[tuple[Sequence[ExactSessionSlot], Mapping[str, tuple[int, ...] | MatrixProduct]]],
     *,
     opened_element_budget: int = 16_384,
     max_key_bytes_per_party: int = 2 << 20,
@@ -613,7 +614,15 @@ def prepare_wide_steps(
                              if wide_arithmetic and slot.operation_id not in packed_split_operations)
     wide_names = {slot.operation_id for slot in wide_slots}
     narrow_slots = tuple(slot for slot in stock_slots if slot.operation_id not in wide_names)
-    core_elements = sum(_bounded_elements(_shape(shape), 1_048_576) for shape in core.values())
+    core_elements = core_bytes = 0
+    for shape in core.values():
+        if isinstance(shape, MatrixProduct):
+            core_elements += shape.work_elements
+            core_bytes += shape.body_bytes
+        else:
+            lanes = _bounded_elements(_shape(shape), 1_048_576)
+            core_elements += lanes
+            core_bytes += 24 * lanes
     split_elements = sum(prod(slot.shape) for slot in split_slots)
     if packed_split_operations:
         split_key_sizes = tuple(
@@ -650,7 +659,7 @@ def prepare_wide_steps(
             max_key_bytes_per_party - projected.per_party_key_bytes + tree.per_party_key_bytes - reserved_wide_keys
         )
         body_spare = (max_material_body_bytes_per_party - projected.per_party_material_body_bytes
-                      + tree.per_party_material_body_bytes - reserved_wide_body - 24 * core_elements)
+                      + tree.per_party_material_body_bytes - reserved_wide_body - core_bytes)
         candidates = []
         allocated_table_bytes = 0
         for slot in narrow_slots:
@@ -677,7 +686,7 @@ def prepare_wide_steps(
         direct, compact, packed = allocate_short_floors(
             tuple(slot for slot in narrow_slots if slot.method == "fss"),
             reserved_key_bytes=reserved_wide_keys + (tree_quote.per_party_key_bytes if tree_quote else 0),
-            reserved_body_bytes=(reserved_wide_body + 24 * core_elements
+            reserved_body_bytes=(reserved_wide_body + core_bytes
                                  + (tree_quote.per_party_material_body_bytes if tree_quote else 0)),
             max_key_bytes=max_key_bytes_per_party,
             max_body_bytes=max_material_body_bytes_per_party,
@@ -737,7 +746,7 @@ def prepare_wide_steps(
     direct_key_bytes = table_bytes + compact_bytes
     key_bytes = narrow.per_party_key_bytes + split_key_bytes + direct_key_bytes + packed_bytes
     body_bytes = (narrow.per_party_material_body_bytes + split_body_bytes + packed_body
-                   + 24 * (core_elements + direct_elements) + direct_key_bytes)
+                   + core_bytes + 24 * direct_elements + direct_key_bytes)
     if (
         key_bytes > max_key_bytes_per_party or body_bytes > max_material_body_bytes_per_party
         or table_bytes > _MAX_TABLE_BYTES
@@ -747,7 +756,8 @@ def prepare_wide_steps(
     # Derive the combined digest from the already validated stock shape/operation
     # commitment, the actual replacement kernel, the core schedule and budget.
     manifest = ["pllm.wide-reference-schedule.v2", WIDE_TRUNCATION_METHOD, projected.schedule_digest,
-                [(len(slots), sorted(products.items())) for slots, products in stages],
+                [(len(slots), sorted((name, shape.manifest() if isinstance(shape, MatrixProduct) else shape)
+                                     for name, shape in products.items())) for slots, products in stages],
                 opened_element_budget, _DIRECT, sorted(direct - compact)]
     if packed_comparisons:
         manifest.extend([_COMPACT, sorted(compact), _PACKED, sorted(packed - dense_short)])
@@ -989,6 +999,10 @@ class WideComputeParty(ArithmeticFssComputeParty):
         source = self.preprocessing
         peer = self.peer
         try:
+            if source.boolean_comparisons is not None:
+                floor = source.boolean_comparisons.lookup_truncation(operation_id)
+                if floor is not None:
+                    return await floor.run(self, value, bits=bits, signed_bound=signed_bound)
             if operation_id not in source._wide_slots:
                 return await super().truncate(value, operation_id, bits=bits, signed_bound=signed_bound)
             runtime = self.runtime

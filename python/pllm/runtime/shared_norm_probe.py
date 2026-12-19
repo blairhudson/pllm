@@ -14,6 +14,7 @@ from uuid import uuid4
 import numpy as np
 
 from .shared_carry import carry_tree_schedule
+from .shared_contraction import MatrixProduct, issue_matrix_triples
 from .shared_mpc import (
     ExactSessionSlot,
     ExactTruncationMaskShare,
@@ -76,6 +77,8 @@ class _IssuedMaterial:
     key_bytes: int = 0
     core_triples: int = 0
     carry_triples: int = 0
+    matrix_work_elements: int = 0
+    matrix_opening_words: int = 0
 
 
 class _LocalSocket:
@@ -157,7 +160,7 @@ def _probe_carry_schedule(slot: ExactSessionSlot):
 
 def prepare_exact_probe(
     dealer: ReferenceDealer, inventories: tuple[LocalPreprocessingInventory, ...],
-    slots: tuple[ExactSessionSlot, ...], core: dict[str, tuple[int, ...]],
+    slots: tuple[ExactSessionSlot, ...], core: dict[str, tuple[int, ...] | MatrixProduct],
     carries: dict[str, tuple[int, ...]],
 ) -> tuple[_IssuedMaterial, ...]:
     """Count issued array bodies and encoded keys as they enter party inventory."""
@@ -188,6 +191,17 @@ def prepare_exact_probe(
                                         + mask.high_bit_shares.nbytes + mask.key_bytes)
 
     for operation, shape in (core | carries).items():
+        if isinstance(shape, MatrixProduct):
+            if operation in carries:
+                raise SharedMPCError("matrix triple cannot be used for a floor carry")
+            pair = issue_matrix_triples(dealer, operation, shape)
+            for inventory, material, triple in zip(inventories, issued, pair, strict=True):
+                inventory.add_triple(operation, triple)
+                material.body_bytes += shape.body_bytes
+                material.core_triples += shape.work_elements
+                material.matrix_work_elements += shape.work_elements
+                material.matrix_opening_words += shape.opening_shape[0]
+            continue
         pair = dealer.multiplication_triples(shape, operation)
         for inventory, material, triple in zip(inventories, issued, pair, strict=True):
             inventory.add_triple(operation, triple)

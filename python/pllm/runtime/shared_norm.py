@@ -155,6 +155,7 @@ class RMSNormApproximation:
         fuse_tail: bool = False,
         lookup_method: RMSNormLookupMethod | None = None,
         lookups: list[IndexedLookup] | None = None,
+        weight_floor_bounds: dict[str, int] | None = None,
     ) -> tuple[tuple[str, tuple[int, ...], int], ...]:
         """Return exact floors and append any separately admitted typed lookup slots.
 
@@ -162,7 +163,7 @@ class RMSNormApproximation:
         Raw indexed methods fold the mean into their table. The mean-indexed
         method schedules the exact reduced mean separately.
         """
-        schedule, _, _, _, indexed = self._exact_plan(
+        schedule, bounds, _, _, indexed = self._exact_plan(
             shape, signed_bound, prefix=prefix, refine_inverse=refine_inverse, staircase=staircase,
             compact_staircase=compact_staircase, fuse_tail=fuse_tail,
             lookup_method=lookup_method,
@@ -171,6 +172,9 @@ class RMSNormApproximation:
             if lookups is None:
                 raise SharedMPCError("RMSNorm requires a typed lookup schedule")
             lookups.extend(indexed.slots)
+        weight_op = f"{prefix}.weight_truncate"
+        if weight_floor_bounds is not None and schedule and schedule[-1][0] == weight_op:
+            weight_floor_bounds[weight_op] = max(1, bounds.weight_product // self.weight_factor)
         return schedule
 
     def _exact_plan(

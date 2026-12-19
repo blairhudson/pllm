@@ -10,7 +10,7 @@ from math import prod
 import numpy as np
 
 from .shared_arithmetic_fss import _ArithmeticMaskShare
-from .shared_boolean_comparison import BooleanCarryComparison, BooleanComparisonInventory, BooleanComparisonSchedule
+from .shared_boolean_comparison import BooleanComparisonInventory, BooleanComparisonSchedule, BooleanSlot
 from .shared_compact_fss import (
     ArithmeticComparisons,
     _PackedPointShare,
@@ -37,6 +37,7 @@ from .shared_compact_prep import (
     _stream,
     _word_bytes,
 )
+from .shared_contraction import MatrixProduct, MatrixTripleShare
 from .shared_dense_floor import _DenseBooleanShare, dense_boolean_key_bytes
 from .shared_indexed import IndexedLookup, IndexedLookupSchedule, IndexedPartyInventory, _IndexedShare, issue_indexed_slot
 from .shared_mpc import BeaverTripleShare, ExactSessionAdmission, FssTruncationMaskShare, SharedMPCError
@@ -69,7 +70,7 @@ class CycleLookups:
     """Bind optional typed lookup schedules before allocating wide material."""
 
     graph_digest: str
-    stages: tuple[tuple[IndexedLookup | ScoreFloorFusion | BooleanCarryComparison, ...], ...]
+    stages: tuple[tuple[IndexedLookup | ScoreFloorFusion | BooleanSlot, ...], ...]
     indexed: IndexedLookupSchedule | None
     fusion: ScoreFusionSchedule | None
     boolean: BooleanComparisonSchedule | None
@@ -79,9 +80,8 @@ class CycleLookups:
     def bind(cls, digest, stages, wide_stages):
         indexed = tuple(tuple(s for s in step if isinstance(s, IndexedLookup)) for step in stages)
         fused = tuple(tuple(s for s in step if isinstance(s, ScoreFloorFusion)) for step in stages)
-        comparisons = tuple(tuple(s for s in step if isinstance(s, BooleanCarryComparison)) for step in stages)
-        names = [s.operation_id for step in indexed for s in step]
-        names.extend(name for step in fused + comparisons for s in step for name in s.frame_operations)
+        comparisons = tuple(tuple(s for s in step if isinstance(s, BooleanSlot)) for step in stages)
+        names = [name for step in indexed + fused + comparisons for s in step for name in s.frame_operations]
         occupied = set()
         for slots, core, carries in wide_stages:
             occupied.update(core)
@@ -223,6 +223,12 @@ class _WideCyclePacket(CompactPrepPacket):
             raise
 
 
+def _triple_shapes(spec):
+    if isinstance(spec, MatrixProduct):
+        return spec.left_shape, spec.right_shape, spec.output_shape
+    return spec, spec, spec
+
+
 def _seeded_wide_sizes(slots, triples):
     mask_bytes = 0
     for slot in slots:
@@ -237,15 +243,20 @@ def _seeded_wide_sizes(slots, triples):
             mask_bytes += 24 * lanes + 9 * prod(predicates) + (8 * prod(products) if products is not None else 0)
         else:
             mask_bytes += 8 * sum(map(prod, _mask_shapes(slot))) + lanes
-    return mask_bytes, 24 * sum(prod(shape) for _, shape in triples)
+    input_bytes = output_bytes = 0
+    for _, spec in triples:
+        left, right, output = _triple_shapes(spec)
+        input_bytes += 8 * (prod(left) + prod(right))
+        output_bytes += 8 * prod(output)
+    return mask_bytes, input_bytes + output_bytes, input_bytes
 
 
 def _encode_seeded_wide_bodies(inventories, layout, slots):
     """Reshare admitted masks and issue wire triples for a single dealer frame."""
-    mask_bytes, triple_bytes = _seeded_wide_sizes(slots, layout.triples)
+    mask_bytes, triple_bytes, input_bytes = _seeded_wide_sizes(slots, layout.triples)
     # Small frames stay dense so neither recipient pays extra or needs more
     # wire capacity than the admitted body.
-    if min(mask_bytes + triple_bytes, 2 * triple_bytes // 3) <= _SHARE_SEED_BYTES:
+    if input_bytes <= _SHARE_SEED_BYTES:
         return None
     first_seed, second_seed = (secrets.token_bytes(_SHARE_SEED_BYTES) for _ in inventories)
     first, _, _ = _encode_wide_body(inventories[0], slots, (), consume=False, omit_masks=True)
@@ -261,12 +272,14 @@ def _encode_seeded_wide_bodies(inventories, layout, slots):
     # a correction to c; each party derives its a and b from its own seed.
     first_triples = _stream(first_seed, layout, 0, 1, triple_bytes)
     second_triples = _stream(second_seed, layout, 1, 1, triple_bytes)
-    for _, shape in layout.triples:
-        a, b, c = (_read_words(first_triples, shape) for _ in range(3))
-        x, y, z = (_read_words(second_triples, shape) for _ in range(3))
-        second.extend(_word_bytes((a + x) * (b + y) - c - z))
+    for _, spec in layout.triples:
+        shapes = _triple_shapes(spec)
+        a, b, c = (_read_words(first_triples, shape) for shape in shapes)
+        x, y, z = (_read_words(second_triples, shape) for shape in shapes)
+        product = (a + x) @ (b + y) if isinstance(spec, MatrixProduct) else (a + x) * (b + y)
+        second.extend(_word_bytes(product - c - z))
     logical_bytes = len(first) - _SHARE_SEED_BYTES + mask_bytes + triple_bytes
-    if logical_bytes != len(second) - _SHARE_SEED_BYTES + 2 * triple_bytes // 3:
+    if logical_bytes != len(second) - _SHARE_SEED_BYTES + input_bytes:
         raise SharedMPCError("seeded wide parties encoded unequal logical bodies")
     return (first, second), logical_bytes
 
@@ -277,7 +290,7 @@ def _decode_wide_body(cursor, inventory, slots, triples, budget, *, seeded_layou
     mask_source = triple_source = cursor
     if seeded_layout is not None:
         seed = cursor.take(_SHARE_SEED_BYTES).tobytes()
-        mask_bytes, triple_bytes = _seeded_wide_sizes(slots, triples)
+        mask_bytes, triple_bytes, _ = _seeded_wide_sizes(slots, triples)
         if party == 0:
             mask_source = _stream(seed, seeded_layout, party, 0, mask_bytes)
         triple_source = _stream(seed, seeded_layout, party, 1, triple_bytes)
@@ -367,11 +380,13 @@ def _decode_wide_body(cursor, inventory, slots, triples, budget, *, seeded_layou
             discarded += size
         if slot.method not in (_DENSE_BOOLEAN, DENSE_SPLIT_TWO_EXCHANGE_METHOD):
             prefixes += sum(k.expanded_bytes for k in keys)
-    for name, shape in triples:
-        a, b, c = (words(shape, triple_source) for _ in range(3))
+    for name, spec in triples:
+        a, b, c = (words(shape, triple_source) for shape in _triple_shapes(spec))
         if seeded_layout is not None and party == 1:
-            c += _read_words(cursor, shape)
-        inventory.add_triple(name, BeaverTripleShare(session, name, party, a, b, c))
+            c += _read_words(cursor, c.shape)
+        triple = (MatrixTripleShare(session, name, party, spec, a, b, c) if isinstance(spec, MatrixProduct)
+                  else BeaverTripleShare(session, name, party, a, b, c))
+        inventory.add_triple(name, triple)
     if ((mask_source is not cursor and mask_source.remaining)
             or (triple_source is not cursor and triple_source.remaining)):
         raise SharedMPCError("seeded wide shares differ from the admitted layout")

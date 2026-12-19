@@ -358,6 +358,12 @@ async def _measure_cycles(
             dense_split_tables=dense_split_tables, dense_short_tables=dense_short_tables,
             split_comparison_bound=plan.vocabulary.split_comparison_bound,
             packed_attention_values=plan.packed_attention_values,
+            packed_indexed_keys=plan.packed_indexed_keys,
+            boolean_short_floor_layers=[i for i, layer in enumerate(plan.layers) if layer.boolean_short_floors],
+            boolean_norm_weight_sites=[
+                (i, site) for i, layer in enumerate(plan.layers) for site in layer.boolean_norm_weight_floors
+            ],
+            contracted_product_layers=[i for i, layer in enumerate(plan.layers) if layer.attention.contracted_products],
             probability_methods=[layer.attention.probability_method for layer in plan.layers],
             score_encodings=[layer.attention.score_fusion_encoding for layer in plan.layers],
             norm_lookups=[layer.norm_lookup for layer in plan.layers],
@@ -479,6 +485,8 @@ async def run_shared_vocabulary_cycle_probe(
     ranked_norm_tails=False, staircase_norm_tails=False, norm_layers=None, carry_scores=False, folded_product=False,
     selector_layouts: tuple[VocabularyArityLayout | None, ...] | None = None,
     dense_split_tables=False, dense_short_tables=False,
+    seeded_carry_scores=False, contracted_products=False, packed_indexed_keys=False, boolean_short_floors=False,
+    boolean_norm_weight_sites=(),
     transform: VocabularyPlanTransform | None = None,
 ) -> dict:
     """Measure exact replenished feedback.
@@ -501,8 +509,14 @@ async def run_shared_vocabulary_cycle_probe(
                          parallel_winner_moves, interval_decoder, native_score, compact_splits, packed_values,
                          indexed_probability, carry_mlp, paired_scores, seeded_refill, indexed_ranks, affine_moves,
                          ranked_norm_tails, staircase_norm_tails, carry_scores, folded_product,
-                         dense_split_tables, dense_short_tables)):
+                         dense_split_tables, dense_short_tables, seeded_carry_scores, contracted_products,
+                         packed_indexed_keys, boolean_short_floors)):
         raise ValueError("vocabulary cycle modes must be boolean")
+    compose_capacity = seeded_carry_scores or contracted_products or packed_indexed_keys or boolean_short_floors
+    if compose_capacity and not single_opening:
+        raise ValueError("decoder capacity options require single opening")
+    if boolean_norm_weight_sites and not boolean_short_floors:
+        raise ValueError("Boolean norm weight sites require Boolean short floors")
     if native_score and not native_threads:
         raise ValueError("native score execution requires native threads")
     if stream_refill and not single_opening:
@@ -537,6 +551,8 @@ async def run_shared_vocabulary_cycle_probe(
         raise ValueError("paired scores require Boolean score layers")
     if carry_scores and (not boolean_layers or paired_scores):
         raise ValueError("carry scores require Boolean score layers without paired scores")
+    if seeded_carry_scores and (not boolean_layers or paired_scores or carry_scores):
+        raise ValueError("seeded carry scores require Boolean score layers without other score encodings")
     if norm_tail_sites is not None and not fused_decoder:
         raise ValueError("joint norm tail requires a fused decoder")
     if ranked_norm_tails and (not fused_decoder or norm_tail_sites is not None):
@@ -585,15 +601,14 @@ async def run_shared_vocabulary_cycle_probe(
         from pllm.runtime.shared_vocabulary_transform import compact_vocabulary_plan
 
         plan, certificate = compact_vocabulary_plan(plan)
-    if paired_scores or carry_scores:
+    if paired_scores or carry_scores or seeded_carry_scores:
         from pllm.runtime.shared_vocabulary_long import prefix_bound_vocabulary_plan
 
-        # Intermediate decoder transforms validate their indexed schedules too.
         plan = prefix_bound_vocabulary_plan(plan)
     if fused_decoder:
         from pllm.runtime.shared_vocabulary_decoder import fused_vocabulary_plan
 
-        plan = fused_vocabulary_plan(plan)
+        plan = fused_vocabulary_plan(plan, validate=not compose_capacity)
     if compressed_moves or split_selector_levels or parallel_winner_moves:
         plan = replace(plan, vocabulary=replace(
             plan.vocabulary, compressed_moves=compressed_moves, split_selector_levels=split_selector_levels,
@@ -603,11 +618,11 @@ async def run_shared_vocabulary_cycle_probe(
     if fold_gates:
         from pllm.runtime.shared_vocabulary_width import width_vocabulary_plan
 
-        plan = width_vocabulary_plan(plan, batch_folded_gates=batch_folded_gates)
+        plan = width_vocabulary_plan(plan, batch_folded_gates=batch_folded_gates, validate=not compose_capacity)
     if interval_decoder:
         from pllm.runtime.shared_vocabulary_decoder import interval_vocabulary_plan
 
-        plan = interval_vocabulary_plan(plan)
+        plan = interval_vocabulary_plan(plan, validate=not compose_capacity)
     if selector_arities is not None:
         from pllm.runtime.shared_vocabulary_arity import mixed_arity_vocabulary_plan
 
@@ -625,7 +640,18 @@ async def run_shared_vocabulary_cycle_probe(
             indexed_probability=indexed_probability, boolean_layers=tuple(boolean_layers),
             norm_tail_sites=None if norm_tail_sites is None else tuple(norm_tail_sites),
             carry_mlp=carry_mlp, paired_scores=paired_scores, carry_scores=carry_scores,
+            seeded_carry_scores=seeded_carry_scores, validate=not compose_capacity,
         )
+    if contracted_products:
+        plan = replace(plan, layers=tuple(
+            replace(layer, attention=replace(layer.attention, contracted_products=True)) for layer in plan.layers
+        ))
+    if packed_indexed_keys:
+        plan = replace(plan, packed_indexed_keys=True)
+    if boolean_short_floors:
+        from pllm.runtime.shared_vocabulary_decoder_fusion import boolean_short_floor_vocabulary_plan
+
+        plan = boolean_short_floor_vocabulary_plan(plan, norm_weight_sites=boolean_norm_weight_sites)
     if ranked_norm_tails or staircase_norm_tails:
         from pllm.runtime.shared_vocabulary_decoder_fusion import transform as fuse_norm_tails
 
@@ -644,6 +670,14 @@ async def run_shared_vocabulary_cycle_probe(
     if transform is not None:
         plan = transform(plan)
         _validate_full_head_transform(baseline, plan)
+    if compose_capacity:
+        from pllm.runtime.shared_vocabulary_long import validate_long_vocabulary_plan
+
+        # Intermediate schedules can exceed lookup limits before compression.
+        validate_long_vocabulary_plan(
+            plan, admit=True, step_exchange_target=step_exchange_target,
+            dense_split_tables=dense_split_tables, dense_short_tables=dense_short_tables,
+        )
     compile_seconds = perf_counter() - began
     link = LinkConditions(latency_ms=rtt_ms / 2)
     variants = [("transformed", plan, compile_seconds, fused_decoder)]
