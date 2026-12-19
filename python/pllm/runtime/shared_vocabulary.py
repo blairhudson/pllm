@@ -21,9 +21,10 @@ from .shared_vocabulary_domains import SINGLE_OPENING_VOCABULARY_LIMIT
 from .shared_vocabulary_moves import CompressedVocabularyMoves, VocabularyMoveLayout
 from .shared_vocabulary_winner_moves import WINNER_MOVE_LEVELS, VocabularyWinnerMove
 from .shared_wide import (
-    PACKED_SPLIT_COMPACT_BITS, PACKED_SPLIT_METHOD, PACKED_SPLIT_TWO_EXCHANGE_METHOD,
-    WideComputeParty, WidePreprocessingInventory,
+    DENSE_SPLIT_TWO_EXCHANGE_METHOD, PACKED_SPLIT_COMPACT_BITS, PACKED_SPLIT_METHOD,
+    WideComputeParty, WidePreprocessingInventory, dense_split_widths,
     _ARITHMETIC_DCF_METHODS,
+    _TWO_EXCHANGE_SPLIT_METHODS,
     _split_payload_bytes,
 )
 
@@ -291,19 +292,22 @@ class PrivateVocabularyPlan:
             if comparison.operation_id in slots:
                 raise SharedMPCError("private vocabulary Boolean comparison overlaps floor admission")
             comparison.check(party)
-        split_method = PACKED_SPLIT_TWO_EXCHANGE_METHOD if self.packed_split_two_exchange else PACKED_SPLIT_METHOD
+        split_methods = _TWO_EXCHANGE_SPLIT_METHODS if self.packed_split_two_exchange else (PACKED_SPLIT_METHOD,)
         for level, (name, shape, bits) in enumerate(self._comparison_geometry(operation)):
             if level < self.boolean_selector_levels:
                 continue
             slot = slots.get(name)
             if level < self.split_selector_levels:
-                if (slot is None or slot.method != split_method
-                         or (slot.shape, slot.bits, slot.low_bits) != (shape, bits, bits // 2)):
+                dense = slot is not None and slot.method == DENSE_SPLIT_TWO_EXCHANGE_METHOD
+                low_bits = dense_split_widths(bits)[0] if dense else bits // 2
+                if (slot is None or slot.method not in split_methods
+                        or (slot.shape, slot.bits, slot.low_bits) != (shape, bits, low_bits)):
                     raise SharedMPCError("private vocabulary split comparison differs from admission")
                 source._require_wide(name, shape, bits)
                 if (prod(shape) > party.max_opening_elements
                         or _split_payload_bytes(
                             source.session_id, name, source.party, shape, two_exchange=self.packed_split_two_exchange,
+                            dense_tables=dense,
                         ) > peer.max_payload_bytes):
                     raise SharedMPCError("private vocabulary comparison exceeds peer opening limits")
                 continue

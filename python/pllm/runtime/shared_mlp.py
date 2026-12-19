@@ -1,13 +1,16 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Literal
+from math import prod
+from typing import TYPE_CHECKING, Literal
 
 import numpy as np
 
 from .shared_carry_floor import CarryFloor
 from .shared_gate_fusion import GateFusion, gate_activation_slot
-from .shared_indexed import IndexedLookup
+from .shared_indexed import (
+    IndexedLookup, IndexedTableRow, IntervalIndexedLookup, IntervalOnlyTableRow, _MAX_INTERVAL_TABLE_WORDS, _digest,
+)
 from .shared_mpc import (
     BeaverTripleShare,
     MultiplicationState,
@@ -23,12 +26,16 @@ from .shared_mpc import (
 )
 from .shared_projection_reuse import GateProjectionReuse
 
+if TYPE_CHECKING:
+    from .shared_party import SharedComputeParty
+
 NetworkGateFusion = GateFusion | Literal[
     "projection_interval", "projection_vector", "projection_product", "linearized_projection",
-    "linearized_projection_carry",
+    "linearized_projection_carry", "linearized_product_lookup",
 ]
 PROJECTION_FUSIONS = ("projection_interval", "projection_vector", "projection_product")
 CARRY_GATE_FUSION = "linearized_projection_carry"
+FOLDED_PRODUCT_LOOKUP = "linearized_product_lookup"
 
 
 @dataclass(frozen=True, slots=True)
@@ -100,6 +107,64 @@ def batched_linearized_projection(
     return matrix
 
 
+@dataclass(frozen=True, slots=True, kw_only=True)
+class FoldedProductLookup(IntervalIndexedLookup):
+    """Pack two signed projection codes into one independently masked index per lane."""
+
+    strides: tuple[int, ...]
+    origins: tuple[int, ...]
+
+    def __post_init__(self) -> None:
+        IntervalIndexedLookup.__post_init__(self)
+        object.__setattr__(self, "fingerprint", _digest([
+            "pllm.folded-product-lookup.v1", self.fingerprint, self.strides, self.origins,
+        ]))
+
+    @classmethod
+    def compile(
+        cls, gate: PublicQuantizedMatrix, up: PublicQuantizedMatrix, shape: tuple[int, ...], *,
+        hidden_bound: int, scale: int, prefix: str,
+    ) -> FoldedProductLookup:
+        def ranges(matrix: PublicQuantizedMatrix) -> tuple[range, ...]:
+            matrix.scaled_bound(hidden_bound)
+            result = []
+            for row, multiplier in zip(matrix.coefficients, matrix.row_multipliers, strict=True):
+                bound = sum(abs(int(word)) for word in row) * int(multiplier) * hidden_bound
+                # Floor both endpoints: the negative endpoint may have greater magnitude.
+                result.append(range((-bound) // matrix.scale, bound // matrix.scale + 1))
+            return tuple(result)
+
+        rows, strides, origins = [], [], []
+        words = 0
+        for activation, rising in zip(ranges(gate), ranges(up), strict=True):
+            size = len(activation) * len(rising)
+            words += size
+            if size > IntervalOnlyTableRow._maximum_values or words > _MAX_INTERVAL_TABLE_WORDS:
+                raise SharedMPCError("folded MLP product exceeds the interval lookup domain")
+            row_type = IntervalOnlyTableRow if size > IndexedTableRow._maximum_values else IndexedTableRow
+            rows.append(row_type(0, tuple(left * right // scale for left in activation for right in rising)))
+            # Every signed activation code occupies one disjoint block of up codes.
+            strides.append(len(rising))
+            origins.append(activation.start * len(rising) + rising.start)
+        return cls(
+            f"{prefix}.folded_product_lookup", (1, prod(shape[:-1]), len(rows), 1), scale, scale, tuple(rows),
+            strides=tuple(strides), origins=tuple(origins), prefix_work_bound=True,
+            forced_prefix_work_bound=any(isinstance(row, IntervalOnlyTableRow) for row in rows),
+        )
+
+    async def run(self, party: SharedComputeParty, activation: SharedTensor, up: SharedTensor) -> SharedTensor:
+        runtime = party.runtime
+        base = self.operation_id
+        high = runtime.mul_public_tensor(activation, self.strides, f"{base}.high")
+        packed = runtime.add(high, up, f"{base}.packed")
+        offset = runtime.add_public(packed, tuple(-origin for origin in self.origins), f"{base}.offset")
+        index = SharedTensor(offset.session_id, offset.tensor_id, offset.party,
+                             offset.values.reshape(self.shape), offset.scale)
+        result = await party.lookup_indexed(index, self)
+        return SharedTensor(result.session_id, result.tensor_id, result.party,
+                            result.values.reshape(up.shape), result.scale)
+
+
 @dataclass(frozen=True, slots=True)
 class _MLPCarryPlan:
     projection: PublicQuantizedMatrix
@@ -149,11 +214,14 @@ def _network_gate_plan(
     hidden_bound: int, scale: int, prefix: str, method: NetworkGateFusion | None,
 ) -> tuple[IndexedLookup | None, GateProjectionReuse | None, PublicQuantizedMatrix | None]:
     gate, up = weights.gate_matrix, weights.up_matrix
-    if method == "linearized_projection":
+    if method in ("linearized_projection", FOLDED_PRODUCT_LOOKUP):
         linearized = linearized_gate_projection(gate, hidden_bound, scale)
         if linearized is None:
             raise SharedMPCError("gate projection exceeds the exact linearized activation range")
-        return None, None, linearized
+        lookup = FoldedProductLookup.compile(
+            linearized, up, shape, hidden_bound=hidden_bound, scale=scale, prefix=prefix,
+        ) if method == FOLDED_PRODUCT_LOOKUP else None
+        return lookup, None, linearized
     if method == "projection_product":
         reuse = GateProjectionReuse.compile_product(gate, up, shape, hidden_bound=hidden_bound, scale=scale, prefix=prefix)
         if reuse is None:
@@ -235,7 +303,7 @@ def network_mlp_schedule(
     if lookup is None and linearized is None:
         products[f"{prefix}.gate_square"] = intermediate
         floors.append((f"{prefix}.activation_truncate", intermediate, bits + 2))
-    if reuse is None or not reuse.fused_product:
+    if not isinstance(lookup, FoldedProductLookup) and (reuse is None or not reuse.fused_product):
         products[f"{prefix}.gate_product"] = intermediate
         floors.append((f"{prefix}.product_truncate", intermediate, bits))
     projection("down_quantize", weights.down_matrix)

@@ -26,6 +26,7 @@ from .shared_mpc import (
     ring_opening_payload_bytes,
 )
 from .shared_reciprocal import check_signed_gap
+from .shared_score_carry import CarryScoreSelectors
 from .shared_score_fusion_interval import (
     MAX_INTERVAL_BITS,
     evaluate_interval_batch,
@@ -51,7 +52,8 @@ _MAX_KEYS = 2 << 20
 _MAX_BODY = 8 << 20
 _MAX_HMAC_PER_ROLE = 8_000_000
 _MASK_DTYPE = np.dtype(np.uint16)
-_BOOLEAN_ENCODINGS = ("boolean_selectors", "boolean_paired_selectors")
+_CARRY_ENCODING = "boolean_carry_selectors"
+_BOOLEAN_ENCODINGS = ("boolean_selectors", "boolean_paired_selectors", _CARRY_ENCODING)
 
 
 def _digest(value: object) -> str:
@@ -103,7 +105,7 @@ def projected_score_raw_bound(
 
 @dataclass(frozen=True, slots=True)
 class ScoreFloorFusion:
-    """One masked opening for each visible raw QK, yielding S + floor(floor(QK/S)*c/S)."""
+    """Exact evaluation of S + floor(floor(QK/S)*c/S) on visible raw QK."""
 
     operation_id: str
     shape: tuple[int, int, int, int]
@@ -121,7 +123,7 @@ class ScoreFloorFusion:
     _minimum: int = field(init=False, repr=False)
     _flips: tuple[tuple[int, int], ...] = field(init=False, repr=False)
     _output_bits: int = field(init=False, repr=False)
-    _boolean: BooleanScoreSelectors | None = field(init=False, repr=False)
+    _boolean: BooleanScoreSelectors | CarryScoreSelectors | None = field(init=False, repr=False)
 
     def __post_init__(self) -> None:
         shape = _shape(self.shape)
@@ -184,10 +186,15 @@ class ScoreFloorFusion:
             if not 1 <= output_bits <= 64 or self.conversion_bits > _MAX_OPENINGS:
                 raise SharedMPCError("Boolean score fusion exceeds the domain or bit-conversion limit")
             low_bits = min(scale.bit_length() - 1, bits - 1)
-            boolean = BooleanScoreSelectors(
-                bits, low_bits, tuple(threshold for threshold, _ in changes),
-                paired_high=self.encoding == "boolean_paired_selectors",
-            )
+            if self.encoding == _CARRY_ENCODING:
+                # raw - (offset - bound) lies strictly inside the signed
+                # domain of bits + 1 for every admitted raw and threshold.
+                boolean = CarryScoreSelectors(bits, low_bits, tuple(offset - bound for offset, _ in changes))
+            else:
+                boolean = BooleanScoreSelectors(
+                    bits, low_bits, tuple(threshold for threshold, _ in changes),
+                    paired_high=self.encoding == "boolean_paired_selectors",
+                )
         object.__setattr__(self, "_boolean", boolean)
         identity = [
             "pllm.score-floor-interval.v1", shape, scale, coefficient, bound, self.reuse_rows, bits, changes, last,
@@ -196,7 +203,9 @@ class ScoreFloorFusion:
             if bits > MAX_PACKED_SCORE_BITS or output_bits > 64 or self.conversion_bits > _MAX_OPENINGS:
                 raise SharedMPCError("packed score fusion exceeds the point or bit-conversion limit")
             identity.extend(["pllm.score-floor-packed-point.v1", self._output_bits, flips])
-        if boolean is not None:
+        if isinstance(boolean, CarryScoreSelectors):
+            identity.extend(["pllm.score-floor-carry-selectors.v1", boolean.low_bits, boolean.gate_counts])
+        elif boolean is not None:
             identity.extend(["pllm.score-floor-boolean-selectors.v1", boolean.low_bits, boolean.gate_counts])
             if boolean.paired_high:
                 identity.append("pllm.score-floor-paired-high.v1")
@@ -212,14 +221,23 @@ class ScoreFloorFusion:
 
     @property
     def opened_elements(self) -> int:
-        """Ring openings; the separately bounded daBit opening uses packed bits."""
-        return self.elements
+        """Ring openings; Boolean gates and daBit conversions use packed bits."""
+        return 0 if self.encoding == _CARRY_ENCODING else self.elements
+
+    @property
+    def shift_shape(self) -> tuple[int, ...]:
+        return self.active_shape if self.opened_elements else (0,)
+
+    @property
+    def shift_bytes(self) -> int:
+        return self.opened_elements * _MASK_DTYPE.itemsize
 
     @property
     def frame_operations(self) -> tuple[str, ...]:
         if self.conversion_bits:
-            return (self.operation_id, *(f"{self.operation_id}.and{i}" for i in range(len(self._and_chunks))),
-                    self.operation_id + ".bit")
+            extra = len(self._and_chunks) - int(self.encoding == _CARRY_ENCODING)
+            return (self.operation_id, *(f"{self.operation_id}.and{i}" for i in range(extra)),
+                     self.operation_id + ".bit")
         return (self.operation_id,)
 
     @property
@@ -263,7 +281,7 @@ class ScoreFloorFusion:
 
     @property
     def body_bytes(self) -> int:
-        return self.key_bytes + self.elements * _MASK_DTYPE.itemsize
+        return self.key_bytes + self.shift_bytes
 
     @property
     def issue_hmacs(self) -> int:
@@ -491,16 +509,20 @@ class ScoreFusionDealer:
             raise
 
     def _issue(self, slot: ScoreFloorFusion, left: ScoreFusionInventory, right: ScoreFusionInventory) -> None:
-        mask = np.uint64((1 << slot.bits) - 1)
-        point = _random_ring(slot.active_shape) & mask
-        left_share = _random_ring(slot.active_shape) & mask
-        shifts = (left_share.astype(_MASK_DTYPE), ((point - left_share) & mask).astype(_MASK_DTYPE))
-        if slot._boolean is not None:
-            bodies = slot._boolean.issue(point)
-        elif slot.encoding == "packed_point":
-            bodies = issue_packed_score_batch(self.session_id, slot.operation_id, point, slot.bits, slot._output_bits)
+        if isinstance(slot._boolean, CarryScoreSelectors):
+            shifts = (np.empty(slot.shift_shape, dtype=_MASK_DTYPE), np.empty(slot.shift_shape, dtype=_MASK_DTYPE))
+            bodies = slot._boolean.issue(slot.elements)
         else:
-            bodies = issue_interval_batch(self.session_id, slot.operation_id, point, slot.bits)
+            mask = np.uint64((1 << slot.bits) - 1)
+            point = _random_ring(slot.active_shape) & mask
+            left_share = _random_ring(slot.active_shape) & mask
+            shifts = (left_share.astype(_MASK_DTYPE), ((point - left_share) & mask).astype(_MASK_DTYPE))
+            if slot._boolean is not None:
+                bodies = slot._boolean.issue(point)
+            elif slot.encoding == "packed_point":
+                bodies = issue_packed_score_batch(self.session_id, slot.operation_id, point, slot.bits, slot._output_bits)
+            else:
+                bodies = issue_interval_batch(self.session_id, slot.operation_id, point, slot.bits)
         for inventory, share, body in zip((left, right), shifts, bodies, strict=True):
             if len(body) != slot.key_bytes or len(body) + share.nbytes != slot.body_bytes:
                 raise SharedMPCError("issued score fusion material differs from admission")
@@ -538,7 +560,7 @@ class ScoreFusionParty:
         """Preflight material identity and frame bounds before entering any score work."""
         if (
             slot.elements > self.max_opening_elements
-            or ring_opening_payload_bytes(
+            or slot.opened_elements and ring_opening_payload_bytes(
                 self.runtime.session_id, slot.operation_id, self.runtime.party, slot.active_shape, multiply=False,
             ) > self.peer.max_payload_bytes
             or (slot.conversion_bits + 7) // 8 > self.peer.max_payload_bytes
@@ -572,46 +594,33 @@ class ScoreFusionParty:
             runtime.burn_indexed_lookup(slot.operation_id)
             rows, cols = slot._positions()
             values = np.ascontiguousarray(raw.values[..., rows, cols])
-            mask = np.uint64((1 << slot.bits) - 1)
-            local = (values + material.shift) & mask
-            if runtime.party == 0:
-                local = (local + np.uint64(slot.raw_bound)) & mask
-            payload = ValueOpeningFrame(runtime.session_id, slot.operation_id, runtime.party, local).pack()
-            runtime.stats.uploaded_bytes += len(payload)
-            remote = await peer.exchange("lookup.score_fusion.open", slot.operation_id, payload)
-            source.require_active()
-            peer.state.channel_id
-            frame = ValueOpeningFrame.unpack(remote, max_elements=self.max_opening_elements)
-            if (
-                (frame.session_id, frame.operation_id, frame.party, frame.value.shape)
-                != (runtime.session_id, slot.operation_id, 1 - runtime.party, slot.active_shape)
-                or np.any(frame.value > mask)
-            ):
-                raise SharedMPCError("score fusion opening differs from its admitted shape or domain")
-            opened = (local + frame.value) & mask
+            operations = slot.frame_operations
+            if slot.opened_elements:
+                values = await self._open_masked(slot, values, material.shift)
+                operations = operations[1:]
             indicators = None
             if slot.conversion_bits:
                 final_code = (1 << len(slot._changes)) - 1 if selectors else slot._last - slot._minimum
                 if slot._boolean is None:
                     bits, ring_share = prepare_score_conversion(
-                        material.keys, runtime.session_id, slot.operation_id, runtime.party, slot.bits, opened,
+                        material.keys, runtime.session_id, slot.operation_id, runtime.party, slot.bits, values,
                         slot._flips, final_code, slot._output_bits,
                     )
                 else:
-                    operations = iter(slot.frame_operations[1:-1])
+                    and_operations = iter(operations[:-1])
 
                     async def exchange_and(payload: bytes) -> bytes:
                         runtime.stats.uploaded_bytes += len(payload)
-                        remote = await peer.exchange("lookup.score_fusion.and", next(operations), payload)
+                        remote = await peer.exchange("lookup.score_fusion.and", next(and_operations), payload)
                         source.require_active()
                         peer.state.channel_id
                         runtime.stats.downloaded_bytes += len(remote)
                         return remote
 
                     bits, ring_share = await slot._boolean.prepare_conversion(
-                        material.keys, runtime.party, opened, exchange_and, max_opening_bits=_MAX_OPENINGS,
+                        material.keys, runtime.party, values, exchange_and, max_opening_bits=_MAX_OPENINGS,
                     )
-                    if next(operations, None) is not None:
+                    if next(and_operations, None) is not None:
                         raise SharedMPCError("score Boolean circuit did not use all admitted frames")
                 runtime.stats.uploaded_bytes += len(bits)
                 remote_bits = await peer.exchange("lookup.score_fusion.bit", slot.frame_operations[-1], bits)
@@ -629,11 +638,11 @@ class ScoreFusionParty:
                     shares += np.uint64(slot._minimum)
             else:
                 shares = evaluate_interval_batch(
-                    material.keys, runtime.party, slot.bits, opened, slot._changes, slot._last,
+                    material.keys, runtime.party, slot.bits, values, slot._changes, slot._last,
                 )
                 if selectors and slot._changes:
                     indicators = evaluate_score_selectors(
-                        material.keys, runtime.party, slot.bits, opened, slot._changes,
+                        material.keys, runtime.party, slot.bits, values, slot._changes,
                     )
             output = np.zeros(slot.shape, dtype=np.uint64)
             output[..., rows, cols] = shares.reshape(slot.active_shape)
@@ -646,7 +655,6 @@ class ScoreFusionParty:
             source.require_active()
             peer.state.channel_id
             runtime.stats.opened_elements += slot.opened_elements
-            runtime.stats.downloaded_bytes += len(remote)
             return (
                 SharedTensor(runtime.session_id, f"{slot.operation_id}.value", runtime.party, output, slot.scale),
                 selector_share,
@@ -655,3 +663,24 @@ class ScoreFusionParty:
             self.cancel()
             peer.state.abort(f"shared score fusion failed: {type(exc).__name__}")
             raise
+
+    async def _open_masked(self, slot: ScoreFloorFusion, values: np.ndarray, shift: np.ndarray) -> np.ndarray:
+        runtime, peer = self.runtime, self.peer
+        mask = np.uint64((1 << slot.bits) - 1)
+        local = (values + shift) & mask
+        if runtime.party == 0:
+            local = (local + np.uint64(slot.raw_bound)) & mask
+        payload = ValueOpeningFrame(runtime.session_id, slot.operation_id, runtime.party, local).pack()
+        runtime.stats.uploaded_bytes += len(payload)
+        remote = await peer.exchange("lookup.score_fusion.open", slot.operation_id, payload)
+        self._inventory.require_active()
+        peer.state.channel_id
+        frame = ValueOpeningFrame.unpack(remote, max_elements=self.max_opening_elements)
+        if (
+            (frame.session_id, frame.operation_id, frame.party, frame.value.shape)
+            != (runtime.session_id, slot.operation_id, 1 - runtime.party, slot.active_shape)
+            or np.any(frame.value > mask)
+        ):
+            raise SharedMPCError("score fusion opening differs from its admitted shape or domain")
+        runtime.stats.downloaded_bytes += len(remote)
+        return (local + frame.value) & mask

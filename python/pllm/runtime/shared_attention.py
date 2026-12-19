@@ -133,14 +133,16 @@ _FEEDBACK_ENCODINGS = {"packed_feedback": "packed_point", "boolean_feedback": "b
 SCORE_FUSION_ENCODINGS = ("interval", *_FEEDBACK_ENCODINGS.values(), *_FEEDBACK_ENCODINGS)
 _SERIAL_BOOLEAN_ENCODING = "boolean_serial"
 _SERIAL_PAIRED_ENCODING = "boolean_paired_serial"
+_SERIAL_CARRY_ENCODING = "boolean_carry_serial"
 _SERIAL_SCORE_ENCODINGS = {
     _SERIAL_BOOLEAN_ENCODING: "boolean_selectors",
     _SERIAL_PAIRED_ENCODING: "boolean_paired_selectors",
+    _SERIAL_CARRY_ENCODING: "boolean_carry_selectors",
 }
 
 
 def _validate_probability_method(method: str, reciprocal_method: str, score_method: str, encoding: str) -> None:
-    if (encoding not in ("interval", *_FEEDBACK_ENCODINGS.values(), "boolean_paired_selectors")
+    if (encoding not in ("interval", *_FEEDBACK_ENCODINGS.values(), *_SERIAL_SCORE_ENCODINGS.values())
             or (encoding != "interval" and score_method != "fusion")):
         raise SharedMPCError("score fusion encoding requires a supported fusion method")
     indexed = method in ("indexed_vector", "serial_indexed")

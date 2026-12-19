@@ -129,7 +129,7 @@ def quote_binary_graph_scale(
 def _quote_wide_graph(
     schedule, lookup_stages, *, wide_arithmetic, global_allocation, packed_controls=False, extra_binding=(),
     continuation_exchange_limit=None, step_exchange_target=None, packed_split_slots=frozenset(),
-    packed_split_two_exchange=False,
+    packed_split_two_exchange=False, dense_split_tables=False, dense_short_tables=False,
 ):
     stages = []
     for floors, core in schedule:
@@ -144,8 +144,10 @@ def _quote_wide_graph(
         for slot in slots:
             lanes = prod(slot.shape)
             if slot.operation_id in packed_split_slots:
-                keys = packed_split_key_bytes(lanes, bits=slot.bits)
-                body = packed_split_body_bytes(lanes, bits=slot.bits, two_exchange=packed_split_two_exchange)
+                keys = packed_split_key_bytes(lanes, bits=slot.bits, dense_tables=dense_split_tables)
+                body = packed_split_body_bytes(
+                    lanes, bits=slot.bits, two_exchange=packed_split_two_exchange, dense_tables=dense_split_tables,
+                )
                 cost = _Cost(lanes, keys, body, 2, lanes) if packed_split_two_exchange else _Cost(
                     lanes, keys, body, 3, 3 * lanes,
                 )
@@ -164,7 +166,11 @@ def _quote_wide_graph(
                      for s in lookups)
         fixed.append(costs)
 
-    options = {slot.operation_id: _encodings(slot, policy, pack_short_controls=packed_controls) for slot in short}
+    options = {
+        slot.operation_id: _encodings(
+            slot, policy, pack_short_controls=packed_controls, dense_short_tables=dense_short_tables,
+        ) for slot in short
+    }
 
     def with_short_choices(choices):
         for (slots, _, _), costs in zip(stages, fixed, strict=True):
@@ -208,6 +214,7 @@ def _quote_wide_graph(
     geometry = GlobalFloorSchedule.from_wide_steps(
         [(slots, core) for slots, core, _ in stages], lookups=lookups, wide_arithmetic=wide_arithmetic,
         packed_split_operations=packed_split_slots, packed_split_two_exchange=packed_split_two_exchange,
+        dense_split_tables=dense_split_tables,
     )
     if step_exchange_target is not None:
         result["step_exchange_target"] = step_exchange_target
@@ -238,7 +245,7 @@ def _quote_wide_graph(
             reserved_key_bytes=reserved.key_bytes - (_LIMITS["key_bytes"] - lookup_keys),
             reserved_body_bytes=reserved.body_bytes - (_LIMITS["body_bytes"] - lookup_body),
             max_key_bytes=lookup_keys, max_body_bytes=lookup_body,
-            pack_short_controls=packed_controls,
+            pack_short_controls=packed_controls, dense_short_tables=dense_short_tables,
         )
     if baseline["total"]["floor_elements"] - (_LIMITS["floor_elements"] - lookup_elements) < 0:
         raise SharedMPCError("wide graph quote omitted lookup elements")
@@ -249,7 +256,9 @@ def _quote_wide_graph(
     return result
 
 
-def _single_opening_vocabulary_quote(plan, continuation_exchange_limit, step_exchange_target):
+def _single_opening_vocabulary_quote(
+    plan, continuation_exchange_limit, step_exchange_target, *, dense_split_tables, dense_short_tables,
+):
     lookup_stages = []
     try:
         schedule = plan.schedule(lookups=lookup_stages)
@@ -272,6 +281,7 @@ def _single_opening_vocabulary_quote(plan, continuation_exchange_limit, step_exc
             if slot.operation_id in packed_split_slots:
                 payload = max(payload, _split_payload_bytes(
                     _QUOTE_SESSION, slot.operation_id, 0, slot.shape, two_exchange=two_exchange,
+                    dense_tables=dense_split_tables,
                 ))
             elif slot.bits != _SHIFT:
                 products.update(_probe_carry_schedule(slot))
@@ -299,6 +309,7 @@ def _single_opening_vocabulary_quote(plan, continuation_exchange_limit, step_exc
         extra_binding=binding, continuation_exchange_limit=continuation_exchange_limit,
         step_exchange_target=step_exchange_target,
         packed_split_slots=packed_split_slots, packed_split_two_exchange=two_exchange,
+        dense_split_tables=dense_split_tables, dense_short_tables=dense_short_tables,
     )
     return dict(
         result, maximum_ring_opening_payload_bytes=payload, maximum_ring_opening_elements=elements,
@@ -309,6 +320,7 @@ def quote_vocabulary_graph_scale(
     plan: VocabularyFeedbackPlan, *, continuation_exchange_limit: int | None = None,
     step_exchange_target: int | None = None,
     split_selector_levels: int | None = None, packed_split_two_exchange: bool | None = None,
+    dense_split_tables: bool = False, dense_short_tables: bool = False,
 ) -> dict:
     """Price serial feedback before issue, using packed wide allocation for single opening.
 
@@ -328,6 +340,10 @@ def quote_vocabulary_graph_scale(
         type(step_exchange_target) is not int or step_exchange_target <= 0 or not plan.vocabulary.single_opening
     ):
         raise ValueError("a positive step exchange target requires single-opening vocabulary")
+    if any(type(flag) is not bool for flag in (dense_split_tables, dense_short_tables)):
+        raise ValueError("dense table options must be boolean")
+    if (dense_split_tables or dense_short_tables) and not plan.vocabulary.single_opening:
+        raise ValueError("dense tables require single-opening vocabulary")
     override = split_selector_levels is not None or packed_split_two_exchange is not None
     if plan.vocabulary.single_opening:
         if override:
@@ -338,7 +354,14 @@ def quote_vocabulary_graph_scale(
             plan = replace(plan, vocabulary=replace(
                 vocabulary, split_selector_levels=levels, packed_split_two_exchange=two_exchange,
             ))
-        result = _single_opening_vocabulary_quote(plan, continuation_exchange_limit, step_exchange_target)
+        if dense_split_tables and not plan.packed_split_two_exchange:
+            raise ValueError("dense split tables require two-exchange comparisons")
+        result = _single_opening_vocabulary_quote(
+            plan, continuation_exchange_limit, step_exchange_target,
+            dense_split_tables=dense_split_tables, dense_short_tables=dense_short_tables,
+        )
+        if dense_split_tables or dense_short_tables:
+            result.update(dense_split_tables=dense_split_tables, dense_short_tables=dense_short_tables)
         levels = plan.vocabulary.split_selector_levels
         if levels or split_selector_levels is not None:
             result.update(split_selector_levels=levels)

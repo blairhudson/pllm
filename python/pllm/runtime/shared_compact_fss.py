@@ -17,6 +17,7 @@ from threading import Lock
 
 import numpy as np
 
+from .shared_dense_floor import _DenseBooleanShare, _dense_boolean_keys
 from .shared_dpf import PointKeyDealer, _SEED_BYTES, _stretch, _xor
 from .shared_floor_pack import (
     WIDE_ARITHMETIC_BITS as WIDE_ARITHMETIC_BITS,
@@ -318,6 +319,7 @@ def _packed_point_keys(dealer: PointKeyDealer, gate_id: str, point: int, bits: i
 
 def issue_packed_masks(
     dealer: ReferenceDealer, operation: str, shape: tuple[int, ...], bits: int, opening_budget: int,
+    *, dense_tables: bool = False,
 ) -> tuple[FssTruncationMaskShare, ...]:
     """Create independent exact-mask and daBit shares, reusing SDK online FSS."""
     mask = _random_ring(shape)
@@ -326,11 +328,16 @@ def issue_packed_masks(
     value, shifted, sign, ring = (
         dealer.split(clear, operation) for clear in (mask, mask >> bits, mask >> 63, boolean.astype(np.uint64))
     )
-    points = PointKeyDealer(dealer.session_id)
-    keys: tuple[list[_PackedPointShare], list[_PackedPointShare]] = ([], [])
+    points = PointKeyDealer(dealer.session_id) if not dense_tables else None
+    keys: tuple[list[_PackedPointShare | _DenseBooleanShare], ...] = ([], [])
     try:
         for index, point in enumerate((mask & np.uint64((1 << bits) - 1)).flat):
-            for own, key in zip(keys, _packed_point_keys(points, f"{operation}.{index}", int(point), bits), strict=True):
+            gate = f"{operation}.{index}"
+            if points is None:
+                pair = _dense_boolean_keys(dealer.session_id, gate, int(point), bits)
+            else:
+                pair = _packed_point_keys(points, gate, int(point), bits)
+            for own, key in zip(keys, pair, strict=True):
                 own.append(key)
         return tuple(
             FssTruncationMaskShare(

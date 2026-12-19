@@ -44,6 +44,62 @@ def _bits(words: np.ndarray, width: int) -> np.ndarray:
     return ((words[..., None] >> np.arange(width, dtype=np.uint64)) & np.uint64(1)).astype(np.uint8)
 
 
+def _gate_opening_chunks(
+    gate_counts: tuple[int, ...], lanes: int, max_bits: int,
+) -> tuple[tuple[int, ...], ...]:
+    return tuple(
+        tuple(min(max_bits, count - start) for start in range(0, count, max_bits))
+        for count in (2 * lanes * gates for gates in gate_counts)
+    )
+
+
+def _issue_boolean_triples(
+    gate_count: int, *, secret_bits: np.ndarray | None = None,
+) -> tuple[bytes, bytes]:
+    left, right = _random_bits(2 * gate_count).reshape(2, gate_count)
+    triples = np.concatenate((left, right, left & right))
+    secret = triples if secret_bits is None else np.concatenate((secret_bits, triples))
+    random_share = _random_bits(secret.size)
+    return _pack(random_share), _pack(random_share ^ secret)
+
+
+class _ScoreBooleanBatch:
+    """Consume the committed Beaver triples in order, one packed batch per circuit round."""
+
+    def __init__(
+        self, triples: np.ndarray, party: int, chunks: tuple[tuple[int, ...], ...],
+        exchange: Callable[[bytes], Awaitable[bytes]],
+    ) -> None:
+        self._triples = triples
+        self._party = party
+        self._chunks = iter(chunks)
+        self._exchange = exchange
+        self._offset = 0
+
+    async def multiply(self, left: np.ndarray, right: np.ndarray) -> np.ndarray:
+        stop = self._offset + left.shape[1]
+        a, b, c = self._triples[..., self._offset:stop]
+        self._offset = stop
+        local = np.concatenate(((left ^ a).ravel(), (right ^ b).ravel()))
+        chunks = next(self._chunks, ())
+        if local.size != sum(chunks):
+            raise SharedMPCError("score Boolean openings differ from their circuit")
+        start = 0
+        for size in chunks:
+            share = local[start:start + size]
+            share ^= _unpack(await self._exchange(_pack(share)), size)
+            start += size
+        d, e = local.reshape(2, *left.shape)
+        product = c ^ (d & b) ^ (e & a)
+        if self._party == 0:
+            product ^= d & e
+        return product
+
+    def finish(self) -> None:
+        if self._offset != self._triples.shape[-1] or next(self._chunks, None) is not None:
+            raise SharedMPCError("score Boolean circuit left unused material")
+
+
 @dataclass(slots=True)
 class _Comparison:
     """Groups of adjacent bits, low first, compared against public words."""
@@ -131,20 +187,13 @@ class BooleanScoreSelectors:
         return (self.bit_material_count(lanes) + 7) // 8 + score_conversion_bytes(lanes, len(self.thresholds))
 
     def opening_chunks(self, lanes: int, max_bits: int) -> tuple[tuple[int, ...], ...]:
-        return tuple(
-            tuple(min(max_bits, count - start) for start in range(0, count, max_bits))
-            for count in (2 * lanes * gates for gates in self.gate_counts)
-        )
+        return _gate_opening_chunks(self.gate_counts, lanes, max_bits)
 
     def issue(self, point: np.ndarray) -> tuple[bytes, bytes]:
         mask = _bits(point.ravel(), self.bits).ravel()
-        count = point.size * sum(self.gate_counts)
-        left, right = _random_bits(2 * count).reshape(2, count)
-        triples = np.concatenate((left, right, left & right))
-        random_share = _random_bits(mask.size + triples.size)
-        secret = np.concatenate((mask, triples))
+        left, right = _issue_boolean_triples(point.size * sum(self.gate_counts), secret_bits=mask)
         conversion = issue_score_conversion(point.size, len(self.thresholds))
-        return _pack(random_share) + conversion[0], _pack(random_share ^ secret) + conversion[1]
+        return left + conversion[0], right + conversion[1]
 
     async def prepare_conversion(
         self, body: bytes, party: int, opened: np.ndarray,
@@ -158,30 +207,12 @@ class BooleanScoreSelectors:
         data = _unpack(body[:end], count)
         mask = data[:lanes * self.bits].reshape(lanes, 1, self.bits)
         triples = data[lanes * self.bits:].reshape(3, lanes, sum(self.gate_counts))
-        gate_offset = 0
+        batch = _ScoreBooleanBatch(triples, party, self.opening_chunks(lanes, max_opening_bits), exchange)
 
-        async def multiply(
-            operands: tuple[tuple[np.ndarray, np.ndarray], ...], chunks: tuple[int, ...],
-        ) -> np.ndarray:
-            nonlocal gate_offset
+        async def multiply(operands: tuple[tuple[np.ndarray, np.ndarray], ...]) -> np.ndarray:
             left, right = (np.concatenate([part.reshape(lanes, -1) for part in side], axis=1)
                            for side in zip(*operands, strict=True))
-            stop = gate_offset + left.shape[1]
-            a, b, c = triples[..., gate_offset:stop]
-            gate_offset = stop
-            local = np.concatenate(((left ^ a).ravel(), (right ^ b).ravel()))
-            if local.size != sum(chunks):
-                raise SharedMPCError("score Boolean openings differ from their circuit")
-            start = 0
-            for size in chunks:
-                share = local[start:start + size]
-                share ^= _unpack(await exchange(_pack(share)), size)
-                start += size
-            d, e = local.reshape(2, *left.shape)
-            product = c ^ (d & b) ^ (e & a)
-            if party == 0:
-                product ^= d & e
-            return product
+            return await batch.multiply(left, right)
 
         y = opened.reshape(lanes, 1)
         thresholds = np.asarray(self.thresholds, dtype=np.uint64)
@@ -192,12 +223,11 @@ class BooleanScoreSelectors:
         lower = _Comparison.start(mask[..., :self.low_bits], _bits(queries[:, :2], self.low_bits), party)
         high = mask[..., self.low_bits:]
         public_high = _bits(queries >> self.low_bits, self.bits - self.low_bits)
-        rounds = iter(self.opening_chunks(lanes, max_opening_bits))
         paired_width = high.shape[-1] // 2
         if self.paired_high and paired_width:
             width = paired_width * 2
             low_operands = (lower.operands(),) if lower.wide else ()
-            product = await multiply((*low_operands, (high[..., :width:2], high[..., 1:width:2])), next(rounds))
+            product = await multiply((*low_operands, (high[..., :width:2], high[..., 1:width:2])))
             if low_operands:
                 shape = low_operands[0][0].shape
                 lower.merge(product[:, :-paired_width].reshape(shape))
@@ -207,7 +237,7 @@ class BooleanScoreSelectors:
         while lower.wide or upper.wide:
             states = tuple(state for state in (lower, upper) if state.wide)
             operands = tuple(state.operands() for state in states)
-            product = await multiply(operands, next(rounds))
+            product = await multiply(operands)
             start = 0
             for state, (left, _) in zip(states, operands, strict=True):
                 stop = start + left.size // lanes
@@ -216,9 +246,8 @@ class BooleanScoreSelectors:
         low_greater = lower.greater[..., 0]
         shifted_greater = np.repeat(low_greater[:, 1:], len(thresholds), axis=1)
         low_greater = np.concatenate((low_greater[:, :1], shifted_greater), axis=1)
-        suffix = upper.greater[..., 0] ^ await multiply(((upper.equal[..., 0], low_greater),), next(rounds))
-        if gate_offset != triples.shape[-1] or next(rounds, None) is not None:
-            raise SharedMPCError("score Boolean circuit left unused material")
+        suffix = upper.greater[..., 0] ^ await multiply(((upper.equal[..., 0], low_greater),))
+        batch.finish()
         selectors = suffix[:, :1] ^ suffix[:, 1:]
         if party == 0:
             # Suffix parity XOR [y < threshold] yields [z < threshold].

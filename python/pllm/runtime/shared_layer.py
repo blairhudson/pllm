@@ -9,7 +9,10 @@ import numpy as np
 
 from .shared_attention import NetworkSharedKVAttention, SharedKVAttentionPlan
 from .shared_indexed import IntervalIndexedLookup
-from .shared_mlp import CARRY_GATE_FUSION, PROJECTION_FUSIONS, NetworkGateFusion, SharedMLPWeights, network_mlp_schedule
+from .shared_mlp import (
+    CARRY_GATE_FUSION, FOLDED_PRODUCT_LOOKUP, PROJECTION_FUSIONS, NetworkGateFusion, SharedMLPWeights,
+    network_mlp_schedule,
+)
 from .shared_mpc import PublicQuantizedMatrix, SharedMPCError, SharedTensor
 from .shared_norm import NetworkSharedRMSNorm, RMSNormApproximation
 from .shared_norm_fusion import (
@@ -78,7 +81,7 @@ class SharedLayerPlan:
         if self.gate_fusion is not None and (type(self.gate_fusion) is not str
                                                or self.gate_fusion not in (
                                                    "dense", "interval", "linearized_projection", CARRY_GATE_FUSION,
-                                                   *PROJECTION_FUSIONS,
+                                                    FOLDED_PRODUCT_LOOKUP, *PROJECTION_FUSIONS,
                                                )):
             raise SharedMPCError("unsupported shared layer gate fusion")
 
@@ -123,7 +126,9 @@ class SharedLayerPlan:
         return residual + SharedMLPBounds.for_weights(self.mlp, normalized, self.attention.scale).output
 
     def _mlp_execution_bound(self, residual: int, normalized: int) -> int:
-        if self.gate_fusion not in (*PROJECTION_FUSIONS, "linearized_projection", CARRY_GATE_FUSION) or not self.staircase_norm:
+        if self.gate_fusion not in (
+            *PROJECTION_FUSIONS, "linearized_projection", CARRY_GATE_FUSION, FOLDED_PRODUCT_LOOKUP,
+        ) or not self.staircase_norm:
             return normalized
         staircase_bound = self.before_mlp.staircase_output_bound(
             residual, compact_staircase=self.compact_norm_staircase

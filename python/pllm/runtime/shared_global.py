@@ -41,6 +41,7 @@ class GlobalFloorSchedule:
         *, lookups: CycleLookups | None = None, wide_arithmetic: bool = False,
         packed_split_operations: frozenset[str] = frozenset(),
         packed_split_two_exchange: bool = False,
+        dense_split_tables: bool = False,
     ) -> GlobalFloorSchedule:
         """Use the same wide stages and bound lookup schedule as the dealer."""
         from .shared_norm_probe import _probe_carry_schedule
@@ -50,6 +51,8 @@ class GlobalFloorSchedule:
                 or type(packed_split_operations) is not frozenset
                 or (packed_split_operations and not wide_arithmetic)
                 or type(packed_split_two_exchange) is not bool
+                or type(dense_split_tables) is not bool
+                or (dense_split_tables and not packed_split_two_exchange)
                 or (packed_split_two_exchange and not packed_split_operations)):
             raise SharedMPCError("invalid global floor stage options")
         unmatched = set(packed_split_operations)

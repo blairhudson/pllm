@@ -43,6 +43,12 @@ from .shared_dpf import (
     unpack_bit_shares,
 )
 from .shared_dpf_native import prepare_point_keys
+from .shared_dense_floor import (
+    DENSE_BOOLEAN_MAX_BITS,
+    _DenseBooleanShare,
+    _dense_boolean_keys,
+    dense_boolean_key_bytes,
+)
 from .shared_mpc import (
     ExactSessionAdmission,
     ExactSessionSlot,
@@ -64,20 +70,27 @@ from .shared_session import SharedPeerConnection
 WIDE_TRUNCATION_METHOD = "fss_split_8x8"
 PACKED_SPLIT_METHOD = "fss_split_8x8_packed_points"
 PACKED_SPLIT_TWO_EXCHANGE_METHOD = "fss_split_8x8_packed_points_correlated"
+DENSE_SPLIT_TWO_EXCHANGE_METHOD = "fss_split_3limb_dense_boolean_correlated"
 _PACKED_SPLIT_METHODS = (PACKED_SPLIT_METHOD, PACKED_SPLIT_TWO_EXCHANGE_METHOD)
-_SPLIT_METHODS = (WIDE_TRUNCATION_METHOD, *_PACKED_SPLIT_METHODS)
+_TWO_EXCHANGE_SPLIT_METHODS = (PACKED_SPLIT_TWO_EXCHANGE_METHOD, DENSE_SPLIT_TWO_EXCHANGE_METHOD)
+_SPLIT_METHODS = (WIDE_TRUNCATION_METHOD, *_PACKED_SPLIT_METHODS, DENSE_SPLIT_TWO_EXCHANGE_METHOD)
 _DIRECT = "direct_arithmetic_fss"
 _COMPACT = "compact_arithmetic_fss"
 _COMPACT_PACKED_CONTROLS = "compact_arithmetic_fss_packed_controls"
 _ARITHMETIC_DCF_METHODS = (_COMPACT, _COMPACT_PACKED_CONTROLS)
 _DIRECT_METHODS = (_DIRECT, *_ARITHMETIC_DCF_METHODS)
 _PACKED = "packed-point-dpf-v1"
+_DENSE_BOOLEAN = "dense-boolean-floor-v1"
 _SHIFT = WIDE_ARITHMETIC_BITS
 PACKED_SPLIT_COMPACT_BITS = 14
 PACKED_SPLIT_WIDTHS = (PACKED_SPLIT_COMPACT_BITS, _SHIFT)
 _LIMB = 8
 _PREDICATE_NAMES = ("low", "high", "previous")
 _PREDICATES = len(_PREDICATE_NAMES)
+_DENSE_PREDICATE_NAMES = ("low", "middle", "middle_equal", "high", "high_equal")
+# Products of independent masks needed by middle_lt*high_eq and
+# low_lt*middle_eq*high_eq, in this fixed dealer/holder order.
+_DENSE_PRODUCTS = ((1, 4), (0, 2), (0, 4), (2, 4), (0, 2, 4))
 _KEY_BYTES = 17 + 17 * _LIMB
 _WIDE_MASK_ARRAY_BYTES = 24 + _PREDICATES * (1 + 8)
 _WIDE_BYTES = _WIDE_MASK_ARRAY_BYTES + _PREDICATES * _KEY_BYTES + 24
@@ -92,22 +105,63 @@ def _compose_operation(name: str) -> str:
     return f"{name}.wide.compose"
 
 
-def packed_split_key_bytes(elements: int, *, bits: int = _SHIFT) -> int:
+def dense_split_widths(bits: int) -> tuple[int, int, int]:
+    """Balance table sizes; upper limbs each need two predicates."""
+    if type(bits) is not int or bits not in PACKED_SPLIT_WIDTHS:
+        raise SharedMPCError("dense split requires a 14- or 16-bit floor")
+    upper = (bits - 6) // 2
+    return 6, upper, upper
+
+
+def _split_key_specs(bits: int, *, dense_tables: bool) -> tuple[tuple[str, int], ...]:
+    if dense_tables:
+        low, middle, high = dense_split_widths(bits)
+        return tuple(zip(_DENSE_PREDICATE_NAMES, (low, middle, middle, high, high), strict=True))
+    return tuple((name, bits // 2) for name in _PREDICATE_NAMES)
+
+
+def _dense_split_digits(word: int, widths: tuple[int, int, int]) -> tuple[int, ...]:
+    low, middle, high = widths
+    low_digit = word & ((1 << low) - 1)
+    middle_digit = (word >> low) & ((1 << middle) - 1)
+    high_digit = (word >> (low + middle)) & ((1 << high) - 1)
+    return low_digit, middle_digit, middle_digit, high_digit, high_digit
+
+
+def _split_array_shapes(
+    shape: tuple[int, ...], *, two_exchange: bool, dense_tables: bool,
+) -> tuple[tuple[int, ...], tuple[int, ...] | None]:
+    predicates = len(_DENSE_PREDICATE_NAMES) if dense_tables else _PREDICATES
+    if dense_tables:
+        return (*shape, predicates), (*shape, len(_DENSE_PRODUCTS))
+    return (*shape, predicates), shape if two_exchange else None
+
+
+def packed_split_key_bytes(elements: int, *, bits: int = _SHIFT, dense_tables: bool = False) -> int:
     if type(bits) is not int or bits not in PACKED_SPLIT_WIDTHS:
         raise SharedMPCError("packed split requires a 14- or 16-bit floor")
-    return elements * _PREDICATES * packed_point_key_bytes(bits // 2)
+    key_size = dense_boolean_key_bytes if dense_tables else packed_point_key_bytes
+    return elements * sum(key_size(width) for _, width in _split_key_specs(bits, dense_tables=dense_tables))
 
 
-def packed_split_body_bytes(elements: int, *, bits: int = _SHIFT, two_exchange: bool = False) -> int:
+def packed_split_body_bytes(
+    elements: int, *, bits: int = _SHIFT, two_exchange: bool = False, dense_tables: bool = False,
+) -> int:
     """Logical material bytes per party, including packed keys and any triples."""
-    return packed_split_key_bytes(elements, bits=bits) + elements * (
-        _WIDE_MASK_ARRAY_BYTES + (8 if two_exchange else 24)
+    if dense_tables and not two_exchange:
+        raise SharedMPCError("dense split requires two exchanges")
+    bit_shape, product_shape = _split_array_shapes((elements,), two_exchange=two_exchange, dense_tables=dense_tables)
+    composition_bytes = 24 * elements if product_shape is None else 8 * prod(product_shape)
+    return (
+        packed_split_key_bytes(elements, bits=bits, dense_tables=dense_tables)
+        + 24 * elements + 9 * prod(bit_shape) + composition_bytes
     )
 
 
-def _split_payload_bytes(session_id, name, party, shape, *, two_exchange=False):
+def _split_payload_bytes(session_id, name, party, shape, *, two_exchange=False, dense_tables=False):
+    bit_shape, _ = _split_array_shapes(shape, two_exchange=two_exchange, dense_tables=dense_tables)
     comparison_payload = max(
-        (_PREDICATES * prod(shape) + 7) // 8,
+        (prod(bit_shape) + 7) // 8,
         ring_opening_payload_bytes(session_id, name, party, shape, multiply=False),
     )
     if two_exchange:
@@ -129,9 +183,10 @@ class _WideMask:
     sign_bit_share: np.ndarray
     xor_shares: np.ndarray
     ring_shares: np.ndarray
-    keys: tuple[PointKeyShare | _PackedPointShare, ...]
+    keys: tuple[PointKeyShare | _PackedPointShare | _DenseBooleanShare, ...]
     product_share: np.ndarray | None = None
     bits: int = _SHIFT
+    dense_tables: bool = False
 
     @property
     def body_bytes(self) -> int:
@@ -149,6 +204,14 @@ class _WideMask:
     def masked_comparisons(self, opened: np.ndarray) -> tuple[int, ...]:
         results = []
         keys = iter(self.keys)
+        if self.dense_tables:
+            widths = dense_split_widths(self.bits)
+            for word, masks in zip(opened.flat, self.xor_shares.reshape(-1, len(_DENSE_PREDICATE_NAMES)), strict=True):
+                results.extend(
+                    next(keys).less_than_share(digit) ^ int(mask)
+                    for digit, mask in zip(_dense_split_digits(int(word), widths), masks, strict=True)
+                )
+            return tuple(results)
         limb = self.bits // 2
         limb_mask = (1 << limb) - 1
         for word, masks in zip(opened.flat, self.xor_shares.reshape(-1, _PREDICATES), strict=True):
@@ -172,8 +235,9 @@ class WidePreprocessingInventory(ArithmeticFssInventory):
     def __init__(self, admission: ExactSessionAdmission, party: int, *, capacity: int) -> None:
         super().__init__(admission.session_id, party, capacity=capacity)
         self.wide_admission = admission
+        self._floor_slots = {slot.operation_id: slot for slot in admission.slots}
         self._wide_slots = {
-            slot.operation_id: slot for slot in admission.slots if slot.method in _SPLIT_METHODS
+            name: slot for name, slot in self._floor_slots.items() if slot.method in _SPLIT_METHODS
         }
         self._wide_masks: dict[str, _WideMask] = {}
         self._in_flight: dict[str, _WideMask] = {}
@@ -199,25 +263,38 @@ class WidePreprocessingInventory(ArithmeticFssInventory):
     def _stage_wide(self, mask: _WideMask, *, for_delivery: bool = False, deferred_keys=None) -> None:
         self._require_space(mask.mask_id)
         slot = self._wide_slots.get(mask.mask_id)
-        packed = slot is not None and slot.method in _PACKED_SPLIT_METHODS
-        two_exchange = slot is not None and slot.method == PACKED_SPLIT_TWO_EXCHANGE_METHOD
+        if slot is None:
+            raise SharedMPCError("split-byte mask does not match its admitted slot")
+        packed = slot.method in _PACKED_SPLIT_METHODS
+        dense = slot.method == DENSE_SPLIT_TWO_EXCHANGE_METHOD
+        two_exchange = slot.method in _TWO_EXCHANGE_SPLIT_METHODS
+        specs = _split_key_specs(slot.bits, dense_tables=dense)
+        bit_shape, product_shape = _split_array_shapes(slot.shape, two_exchange=two_exchange, dense_tables=dense)
+        key_type = _DenseBooleanShare if dense else _PackedPointShare if packed else PointKeyShare
         if (
-            slot is None
-            or (mask.session_id, mask.party) != (self.session_id, self.party)
+            (mask.session_id, mask.party) != (self.session_id, self.party)
             or (mask.value.shape, mask.bits) != (slot.shape, slot.bits)
-            or slot.bits not in (PACKED_SPLIT_WIDTHS if packed else (_SHIFT,))
-            or slot.low_bits != slot.bits // 2
-            or len(mask.keys) != _PREDICATES * prod(slot.shape)
+            or slot.bits not in (PACKED_SPLIT_WIDTHS if packed or dense else (_SHIFT,))
+            or slot.low_bits != specs[0][1]
+            or mask.dense_tables != dense
+            or any(array.shape != slot.shape or array.dtype != np.uint64
+                   for array in (mask.value, mask.shifted, mask.sign_bit_share))
+            or mask.xor_shares.shape != bit_shape or mask.xor_shares.dtype != np.uint8
+            or np.any(mask.xor_shares > 1)
+            or mask.ring_shares.shape != bit_shape or mask.ring_shares.dtype != np.uint64
+            or len(mask.keys) != len(specs) * prod(slot.shape)
             or (mask.product_share is not None) != two_exchange
             or (mask.product_share is not None
-                and (mask.product_share.shape != slot.shape or mask.product_share.dtype != np.uint64))
+                and (mask.product_share.shape != product_shape or mask.product_share.dtype != np.uint64))
             or any(
-                isinstance(key, _PackedPointShare) != packed
+                type(key) is not key_type
+                or (dense and key.expanded_bytes != key.key_bytes)
                 or (key.session_id, key.party, key.bits, key.gate_id) != (
-                     self.session_id, self.party, slot.low_bits,
-                    f"{slot.operation_id}.{index // _PREDICATES}.{_PREDICATE_NAMES[index % _PREDICATES]}",
+                     self.session_id, self.party, width, f"{slot.operation_id}.{lane}.{predicate}",
+                 )
+                for key, (lane, (predicate, width)) in zip(
+                    mask.keys, ((lane, spec) for lane in range(prod(slot.shape)) for spec in specs), strict=True,
                 )
-                for index, key in enumerate(mask.keys)
             )
         ):
             raise SharedMPCError("split-byte mask does not match its admitted slot")
@@ -226,22 +303,34 @@ class WidePreprocessingInventory(ArithmeticFssInventory):
         elif packed:
             for key in mask.keys:
                 key.prepare(for_delivery=for_delivery)
-        else:
+        elif not dense:
             prepare_point_keys(mask.keys)
         self._wide_masks[mask.mask_id] = mask
 
     def _stage_packed(self, mask: FssTruncationMaskShare, *, for_delivery: bool = False, deferred_keys=None) -> None:
         self._require_space(mask.mask_id)
-        if (mask.session_id, mask.party) != (self.session_id, self.party):
-            raise SharedMPCError("packed point mask belongs to another party or session")
+        slot = self._floor_slots.get(mask.mask_id)
+        if (slot is None or slot.method not in (_PACKED, _DENSE_BOOLEAN)
+                or (slot.shape, slot.bits, slot.low_bits) != (mask.value.shape, mask.bits, 0)
+                or mask.comparison_bits != slot.bits
+                or (mask.session_id, mask.party) != (self.session_id, self.party)):
+            raise SharedMPCError("packed Boolean mask does not match its admitted slot")
+        dense = slot.method == _DENSE_BOOLEAN
+        key_type = _DenseBooleanShare if dense else _PackedPointShare
+        if any(
+            type(key) is not key_type or (dense and key.expanded_bytes != key.key_bytes)
+            for key in mask.comparison_keys
+        ):
+            raise SharedMPCError("packed Boolean key does not match its admitted encoding")
         size = mask.key_bytes
         if self._fss_key_bytes + size > self._max_fss_key_bytes:
             raise SharedMPCError("packed point key budget exceeded")
-        if deferred_keys is not None:
-            deferred_keys.extend(mask.comparison_keys)
-        else:
-            for key in mask.comparison_keys:
-                key.prepare(for_delivery=for_delivery)
+        if not dense:
+            if deferred_keys is not None:
+                deferred_keys.extend(mask.comparison_keys)
+            else:
+                for key in mask.comparison_keys:
+                    key.prepare(for_delivery=for_delivery)
         self._fss_masks[mask.mask_id] = mask
         self._fss_key_bytes += size
 
@@ -263,12 +352,15 @@ class WidePreprocessingInventory(ArithmeticFssInventory):
         compose = _compose_operation(operation_id)
         triple = self._triples.get(compose)
         slot = self._wide_slots.get(operation_id)
-        two_exchange = slot is not None and slot.method == PACKED_SPLIT_TWO_EXCHANGE_METHOD
+        two_exchange = slot is not None and slot.method in _TWO_EXCHANGE_SPLIT_METHODS
         valid_compose = triple is None if two_exchange else (
             triple is not None and (triple.shape, triple.triple_id) == (shape, compose)
         )
         if (
-            mask is None or (mask.value.shape, mask.bits) != (shape, bits)
+            slot is None or mask is None or (slot.shape, slot.bits) != (shape, bits)
+            or (mask.value.shape, mask.bits) != (shape, bits)
+            or self.exact_admission is None
+            or self.exact_admission.schedule_digest != self.wide_admission.schedule_digest
             or any(key.expanded_bytes == 0 for key in mask.keys)
             or (mask.product_share is not None) != two_exchange or not valid_compose
         ):
@@ -328,32 +420,50 @@ class WideSessionPreparation:
 
 def _issue_wide(
     dealer: ReferenceDealer, slot: ExactSessionSlot, budget: int, keys: PointKeyDealer, *, packed: bool = False,
-    two_exchange: bool = False,
+    two_exchange: bool = False, dense_tables: bool = False,
 ) -> tuple[_WideMask, _WideMask]:
     mask = _random_ring(slot.shape)
-    choices_shape = (*slot.shape, _PREDICATES)
+    choices_shape, _ = _split_array_shapes(slot.shape, two_exchange=two_exchange, dense_tables=dense_tables)
     choice_bits = (_random_ring(choices_shape) & np.uint64(1)).astype(np.uint8)
     xor0 = (_random_ring(choices_shape) & np.uint64(1)).astype(np.uint8)
     operation = slot.operation_id
     limb = slot.bits // 2
     limb_mask = (1 << limb) - 1
+    specs = _split_key_specs(slot.bits, dense_tables=dense_tables)
+    dense_widths = dense_split_widths(slot.bits) if dense_tables else None
     shares = tuple(dealer.split(value, f"{operation}.{name}") for name, value in (
         ("mask", mask), ("shifted", mask >> np.uint64(slot.bits)), ("sign", mask >> np.uint64(63)),
         ("choices", choice_bits.astype(np.uint64)),
     ))
-    # Share only the product of independent low and equality daBit masks.
-    # ReferenceDealer splits it with a fresh uniform ring share independently
-    # of all daBit shares; either holder has only its own product share.
+    # Masked predicates open using mutually independent daBits. The dealer
+    # splits each required monomial with an independent uniform ring share;
+    # a holder sees neither the mask bits nor the unshared products.
     product_shares = (None, None)
-    if two_exchange:
+    if dense_tables:
+        products = np.stack([
+            np.prod(choice_bits[..., indices], axis=-1, dtype=np.uint64) for indices in _DENSE_PRODUCTS
+        ], axis=-1)
+        product_shares = dealer.split(products, f"{operation}.choice_products")
+    elif two_exchange:
         product_shares = dealer.split(choice_bits[..., 0] * choice_bits[..., 2], f"{operation}.choice_product")
-    role_keys: tuple[list[PointKeyShare | _PackedPointShare], ...] = ([], [])
+    role_keys: tuple[list[PointKeyShare | _PackedPointShare | _DenseBooleanShare], ...] = ([], [])
     try:
         for index, word in enumerate(mask.flat):
-            low, high = int(word) & limb_mask, (int(word) >> limb) & limb_mask
-            for predicate, point in zip(_PREDICATE_NAMES, (low, high, high), strict=True):
+            if dense_widths is None:
+                low, high = int(word) & limb_mask, (int(word) >> limb) & limb_mask
+                points = low, high, high
+            else:
+                points = _dense_split_digits(int(word), dense_widths)
+            for (predicate, width), point in zip(specs, points, strict=True):
                 gate = f"{operation}.{index}.{predicate}"
-                pair = _packed_point_keys(keys, gate, point, limb) if packed else keys.issue(gate, point, bits=limb)
+                if dense_tables:
+                    pair = _dense_boolean_keys(
+                        dealer.session_id, gate, point, width, equality=predicate.endswith("_equal"),
+                    )
+                elif packed:
+                    pair = _packed_point_keys(keys, gate, point, width)
+                else:
+                    pair = keys.issue(gate, point, bits=width)
                 for own_keys, key in zip(role_keys, pair, strict=True):
                     own_keys.append(key)
     except BaseException:
@@ -365,7 +475,7 @@ def _issue_wide(
     return tuple(
         _WideMask(dealer.session_id, operation, party, budget, value[party].values, shifted[party].values,
                   sign[party].values, xor, ring[party].values, tuple(role_keys[party]),
-                   product_share=product.values if product is not None else None, bits=slot.bits)
+                  product_share=product.values if product is not None else None, bits=slot.bits, dense_tables=dense_tables)
         for party, (xor, product) in enumerate(zip((xor0, xor0 ^ choice_bits), product_shares, strict=True))
     )
 
@@ -413,6 +523,8 @@ def prepare_wide_steps(
     for_delivery: bool = False,
     packed_split_operations: frozenset[str] = frozenset(),
     packed_split_two_exchange: bool = False,
+    dense_split_tables: bool = False,
+    dense_short_tables: bool = False,
     on_delivery_step=None,
 ) -> WideSessionPreparation:
     """Admit the whole response, then issue and meter each step before use.
@@ -429,18 +541,25 @@ def prepare_wide_steps(
     Named 14- or 16-bit packed_split_operations use three packed limb predicates and one
     carry triple. packed_split_two_exchange replaces each such triple with
     one ring share of a daBit-mask product, saving one exchange.
+    Dense split tables opt those two-exchange slots into three small limbs
+    with independently shared predicates and carry-mask products.
+    Dense short tables replace eligible adaptive two-exchange Boolean keys.
     For dealer delivery retain packed bodies until packetization or cancellation.
     The delivery hook may move each step's bodies after whole-response admission.
     """
     comparison_modes = direct_comparisons, compact_comparisons, adaptive_comparisons
     if (not 1 <= len(stages) <= 4096
-            or any(type(mode) is not bool for mode in (*comparison_modes, wide_arithmetic, pack_short_controls,
-                                                      pack_wide_controls, for_delivery, packed_split_two_exchange))
-            or (pack_short_controls and not adaptive_comparisons)
+             or any(type(mode) is not bool for mode in (
+                 *comparison_modes, wide_arithmetic, pack_short_controls, pack_wide_controls, for_delivery,
+                 packed_split_two_exchange, dense_split_tables, dense_short_tables,
+             ))
+             or (pack_short_controls and not adaptive_comparisons)
+             or (dense_short_tables and not adaptive_comparisons)
             or (pack_wide_controls and not wide_arithmetic)
             or type(packed_split_operations) is not frozenset
             or (packed_split_operations and not wide_arithmetic)
              or (packed_split_two_exchange and not packed_split_operations)
+             or (dense_split_tables and not packed_split_two_exchange)
              or (on_delivery_step is not None and (not for_delivery or not callable(on_delivery_step)))
             or sum(comparison_modes) > 1):
         raise SharedMPCError("invalid split-byte step schedule")
@@ -497,9 +616,13 @@ def prepare_wide_steps(
     core_elements = sum(_bounded_elements(_shape(shape), 1_048_576) for shape in core.values())
     split_elements = sum(prod(slot.shape) for slot in split_slots)
     if packed_split_operations:
-        split_key_sizes = tuple(packed_split_key_bytes(prod(slot.shape), bits=slot.bits) for slot in split_slots)
+        split_key_sizes = tuple(
+            packed_split_key_bytes(prod(slot.shape), bits=slot.bits, dense_tables=dense_split_tables)
+            for slot in split_slots
+        )
         split_body_bytes = sum(
-            packed_split_body_bytes(prod(slot.shape), bits=slot.bits, two_exchange=packed_split_two_exchange)
+            packed_split_body_bytes(prod(slot.shape), bits=slot.bits, two_exchange=packed_split_two_exchange,
+                                    dense_tables=dense_split_tables)
             for slot in split_slots
         )
     else:
@@ -507,6 +630,8 @@ def prepare_wide_steps(
         split_body_bytes = split_elements * _WIDE_BYTES
     split_key_bytes = sum(split_key_sizes)
     packed_method = PACKED_SPLIT_TWO_EXCHANGE_METHOD if packed_split_two_exchange else PACKED_SPLIT_METHOD
+    if dense_split_tables:
+        packed_method = DENSE_SPLIT_TWO_EXCHANGE_METHOD
     arithmetic_elements = sum(prod(slot.shape) for slot in arithmetic_slots)
     arithmetic_bytes = sum(
         arithmetic_body_bytes(_SHIFT, prod(slot.shape), packed_controls=pack_wide_controls)
@@ -557,7 +682,12 @@ def prepare_wide_steps(
             max_key_bytes=max_key_bytes_per_party,
             max_body_bytes=max_material_body_bytes_per_party,
             pack_short_controls=pack_short_controls,
+            dense_short_tables=dense_short_tables,
         )
+    dense_short = {
+        slot.operation_id for slot in narrow_slots
+        if dense_short_tables and slot.operation_id in packed and slot.bits <= DENSE_BOOLEAN_MAX_BITS
+    }
     packed_controls = set(compact) if pack_short_controls else set()
     wide_dcf = {slot.operation_id for slot in arithmetic_slots}
     if pack_wide_controls:
@@ -576,7 +706,8 @@ def prepare_wide_steps(
             else:
                 table_bytes += lanes * (8 << slot.bits)
         elif name in packed:
-            packed_bytes += lanes * packed_point_key_bytes(slot.bits)
+            key_size = dense_boolean_key_bytes if name in dense_short else packed_point_key_bytes
+            packed_bytes += lanes * key_size(slot.bits)
     compose_names = [_compose_operation(slot.operation_id) for slot in split_slots]
     openings = [
         *core, *(name for slot in narrow_slots for name, _ in _probe_carry_schedule(slot)),
@@ -619,7 +750,9 @@ def prepare_wide_steps(
                 [(len(slots), sorted(products.items())) for slots, products in stages],
                 opened_element_budget, _DIRECT, sorted(direct - compact)]
     if packed_comparisons:
-        manifest.extend([_COMPACT, sorted(compact), _PACKED, sorted(packed)])
+        manifest.extend([_COMPACT, sorted(compact), _PACKED, sorted(packed - dense_short)])
+    if dense_short:
+        manifest.extend([_DENSE_BOOLEAN, sorted(dense_short)])
     if wide_arithmetic:
         manifest.extend(["pllm.wide-arithmetic-floor.v1", sorted(wide_dcf)])
     if packed_split_operations:
@@ -636,10 +769,12 @@ def prepare_wide_steps(
                          method=_COMPACT_PACKED_CONTROLS if slot.operation_id in packed_controls else _COMPACT,
                          low_bits=0,
                      ) if slot.operation_id in wide_dcf else
-                      replace(slot, method=packed_method, low_bits=slot.bits // 2)
+                       replace(slot, method=packed_method,
+                               low_bits=_split_key_specs(slot.bits, dense_tables=dense_split_tables)[0][1])
                       if slot.operation_id in packed_split_operations else
                     replace(slot, method=WIDE_TRUNCATION_METHOD) if slot.bits == _SHIFT else
-                    replace(slot, method=_PACKED) if slot.operation_id in packed else
+                     replace(slot, method=_DENSE_BOOLEAN) if slot.operation_id in dense_short else
+                     replace(slot, method=_PACKED) if slot.operation_id in packed else
                     replace(slot, method=_COMPACT_PACKED_CONTROLS) if slot.operation_id in packed_controls else
                     replace(slot, method=_COMPACT) if slot.operation_id in compact else
                     replace(slot, method=_DIRECT) if slot.operation_id in direct else slot
@@ -657,7 +792,7 @@ def prepare_wide_steps(
             deferred_keys = [] if on_delivery_step is not None else None
             step = _issue_step(narrow_dealer, inventories, admitted, slots, products, direct, opened_element_budget,
                                keys, compact, packed, for_delivery, packed_controls, packed_split_operations,
-                               packed_split_two_exchange, deferred_keys)
+                                packed_split_two_exchange, dense_split_tables, dense_short, deferred_keys)
             if on_delivery_step is not None:
                 on_delivery_step(index, admitted, inventories, slots, opened_element_budget)
                 # Holder delivery can proceed while the dealer expands its own
@@ -685,7 +820,9 @@ def prepare_wide_steps(
         raise
     prefix_bytes = sum(
         prod(slot.shape) * (((1 << (slot.low_bits or slot.bits)) + 7) // 8) for slot in narrow_slots
-    ) + sum(prod(slot.shape) * _PREDICATES * ((1 << (slot.bits // 2)) // 8) for slot in split_slots)
+        if slot.operation_id not in dense_short
+    ) + sum(prod(slot.shape) * _PREDICATES * ((1 << (slot.bits // 2)) // 8) for slot in split_slots
+            if not dense_split_tables)
     return WideSessionPreparation(
         narrow_dealer, admitted, inventories, entries, len(openings), core_elements,
         sum(s.material.carry_triples for s in steps), sum(s.material.fss_keys for s in steps), prefix_bytes, steps,
@@ -721,7 +858,7 @@ def _compact_short_floors(narrow_slots, wide_bytes, key_target):
 
 def _issue_step(
     dealer, inventories, admission, slots, core, direct, budget, keys, compact, packed, for_delivery, packed_controls,
-    packed_split_operations, packed_split_two_exchange, deferred_keys=None,
+    packed_split_operations, packed_split_two_exchange, dense_split_tables, dense_short, deferred_keys=None,
 ) -> WideStepPreparation:
     replacement = direct | packed | packed_split_operations
     narrow = tuple(s for s in slots if s.bits != _SHIFT and s.operation_id not in replacement)
@@ -755,7 +892,8 @@ def _issue_step(
             else:
                 tables += size
         elif slot.operation_id in packed:
-            mask_pair = issue_packed_masks(dealer, slot.operation_id, slot.shape, slot.bits, budget)
+            dense = slot.operation_id in dense_short
+            mask_pair = issue_packed_masks(dealer, slot.operation_id, slot.shape, slot.bits, budget, dense_tables=dense)
             try:
                 for inventory, material, mask in zip(inventories, issued, mask_pair, strict=True):
                     inventory._stage_packed(mask, for_delivery=for_delivery, deferred_keys=deferred_keys)
@@ -766,19 +904,24 @@ def _issue_step(
                     material.key_bytes += size
                     material.masks += mask.value.size
                     material.fss_keys += len(mask.comparison_keys)
-                packed_bytes += size
-                expanded += len(mask.comparison_keys) * (((1 << slot.bits) + 7) // 8)
+                if not dense:
+                    packed_bytes += size
+                    expanded += len(mask.comparison_keys) * (((1 << slot.bits) + 7) // 8)
             except BaseException:
                 for mask in mask_pair:
                     for key in mask.comparison_keys:
                         key.cancel()
                 raise
         elif slot.bits == _SHIFT or slot.operation_id in packed_split_operations:
-            expanded += prod(slot.shape) * _PREDICATES * ((1 << (slot.bits // 2)) // 8)
             use_packed = slot.operation_id in packed_split_operations
             two_exchange = use_packed and packed_split_two_exchange
-            mask_pair = _issue_wide(dealer, slot, budget, keys, packed=use_packed, two_exchange=two_exchange)
-            if use_packed:
+            dense = use_packed and dense_split_tables
+            if not dense:
+                expanded += prod(slot.shape) * _PREDICATES * ((1 << (slot.bits // 2)) // 8)
+            mask_pair = _issue_wide(
+                dealer, slot, budget, keys, packed=use_packed, two_exchange=two_exchange, dense_tables=dense,
+            )
+            if use_packed and not dense:
                 packed_bytes += sum(key.key_bytes for key in mask_pair[0].keys)
             try:
                 triple_pair = (None, None)
@@ -804,7 +947,24 @@ def _issue_step(
         raise SharedMPCError("unequal split-byte material")
     entries = len(slots) + len(core) + len(carries) + wide_compose_count
     return WideStepPreparation(issued[0], entries, entries + len(slots) - direct_count, direct_count, tables, elapsed,
-                               compact_bytes, packed_bytes, expanded)
+                                compact_bytes, packed_bytes, expanded)
+
+
+def _dense_split_carry(mask, public_bits, signs, comparisons):
+    """Expand high_lt + high_eq*(middle_lt + middle_eq*low_lt)."""
+    low, middle, middle_eq, high, high_eq = np.moveaxis(public_bits, -1, 0)
+    low_share, middle_share, middle_eq_share, high_share, high_eq_share = np.moveaxis(comparisons, -1, 0)
+    low_sign, middle_sign, middle_eq_sign, _, high_eq_sign = np.moveaxis(signs, -1, 0)
+    middle_high, low_middle, low_high, eq_pair, all_three = np.moveaxis(mask.product_share, -1, 0)
+    carry = (
+        high_share + middle_share * high_eq + middle * high_eq_share + middle_sign * high_eq_sign * middle_high
+        + low_share * middle_eq * high_eq + low * middle_eq_share * high_eq + low * middle_eq * high_eq_share
+        + low_sign * middle_eq_sign * low_middle * high_eq + low_sign * high_eq_sign * low_high * middle_eq
+        + middle_eq_sign * high_eq_sign * eq_pair * low + low_sign * middle_eq_sign * high_eq_sign * all_three
+    )
+    if mask.party == 0:
+        carry += high + high_eq * (middle + middle_eq * low)
+    return carry
 
 
 class WideComputeParty(ArithmeticFssComputeParty):
@@ -840,14 +1000,16 @@ class WideComputeParty(ArithmeticFssComputeParty):
                 raise SharedMPCError("exact truncation requires a strict signed gap")
             if value.scale % (1 << bits):
                 raise SharedMPCError("tensor scale cannot be truncated by requested bits")
-            two_exchange = slot.method == PACKED_SPLIT_TWO_EXCHANGE_METHOD
+            two_exchange = slot.method in _TWO_EXCHANGE_SPLIT_METHODS
+            dense = slot.method == DENSE_SPLIT_TWO_EXCHANGE_METHOD
             exchanges = 2 if two_exchange else 3
             elements = value.values.size
             if (
                 elements > self.max_opening_elements
                 or peer.stats.sent_frames + exchanges > peer.state.commitment.maximum_operations
-                or _split_payload_bytes(
-                    runtime.session_id, operation_id, runtime.party, slot.shape, two_exchange=two_exchange,
+                 or _split_payload_bytes(
+                     runtime.session_id, operation_id, runtime.party, slot.shape, two_exchange=two_exchange,
+                     dense_tables=dense,
                 ) > peer.max_payload_bytes
             ):
                 raise SharedMPCError("split-byte floor exceeds peer opening or operation limit")
@@ -879,15 +1041,18 @@ class WideComputeParty(ArithmeticFssComputeParty):
             signs = np.uint64(1) - np.uint64(2) * public_bits
             comparisons = mask.ring_shares * signs
             if mask.product_share is not None:
-                # Expand high_lt + low_lt*high_eq in the public XOR-masked
-                # bits. Only the daBit product term needs correlated material.
-                low, eq = public_bits[..., 0], public_bits[..., 2]
-                carry_values = (
-                    comparisons[..., 1] + eq * comparisons[..., 0] + low * comparisons[..., 2]
-                    + signs[..., 0] * signs[..., 2] * mask.product_share
-                )
-                if runtime.party == 0:
-                    carry_values += public_bits[..., 1] + low * eq
+                if dense:
+                    carry_values = _dense_split_carry(mask, public_bits, signs, comparisons)
+                else:
+                    # Expand high_lt + low_lt*high_eq in the public
+                    # XOR-masked bits, using the dealer-shared daBit product.
+                    low, eq = public_bits[..., 0], public_bits[..., 2]
+                    carry_values = (
+                        comparisons[..., 1] + eq * comparisons[..., 0] + low * comparisons[..., 2]
+                        + signs[..., 0] * signs[..., 2] * mask.product_share
+                    )
+                    if runtime.party == 0:
+                        carry_values += public_bits[..., 1] + low * eq
                 carry = SharedTensor(runtime.session_id, f"{operation_id}.carry", runtime.party,
                                      np.ascontiguousarray(carry_values), 1)
             else:

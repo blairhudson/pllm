@@ -11,7 +11,10 @@ from .shared_dpf import DpfReferenceError, pack_bit_shares, unpack_bit_shares
 from .shared_dpf_native import prepare_point_keys
 from .shared_indexed import IndexedLookup, IndexedPartyInventory
 from .shared_score_fusion import ScoreFusionInventory, ScoreFusionParty
-from .shared_mlp import CARRY_GATE_FUSION, NetworkGateFusion, SharedMLPWeights, _network_gate_plan, batched_linearized_projection
+from .shared_mlp import (
+    CARRY_GATE_FUSION, FoldedProductLookup, NetworkGateFusion, SharedMLPWeights, _network_gate_plan,
+    batched_linearized_projection,
+)
 from .shared_mpc import (
     BeaverTripleShare,
     ExactSessionAdmission,
@@ -910,6 +913,8 @@ class NetworkSharedMLP:
                 result = await self.party.lookup_indexed(indexed, lookup)
                 activation = SharedTensor(result.session_id, result.tensor_id, result.party,
                                           result.values.reshape(gate.shape), result.scale)
+        if isinstance(lookup, FoldedProductLookup):
+            return await self._down(await lookup.run(self.party, activation, up), bounds)
         product = await self.party.multiply(activation, up, f"{self.prefix}.gate_product")
         product = await self.party.truncate(
             product,

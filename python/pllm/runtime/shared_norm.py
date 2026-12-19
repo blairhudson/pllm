@@ -518,6 +518,10 @@ class NetworkSharedRMSNorm:
                 square, f"{self.prefix}.square_truncate", bits=fraction_bits, signed_bound=bounds.square,
             )
         total = runtime.sum_last(square, f"{self.prefix}.sum")
+        if indexed is not None and indexed.tail is not None and indexed.tail.staircase_stride:
+            assert table is not None
+            index = await self._staircase_index(total, table)
+            return await indexed.tail.run(self.party, value, index, rank)
         if indexed is not None and indexed.inverse is not None:
             assert table is not None
             index = await self._staircase_index(total, table)

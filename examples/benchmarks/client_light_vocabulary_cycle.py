@@ -5,6 +5,7 @@ import asyncio
 import json
 
 from pllm.metrics.shared_vocabulary_cycle_probe import run_shared_vocabulary_cycle_probe
+from pllm.runtime.shared_vocabulary_arity_schedule import VocabularyArityLayout
 
 
 def main() -> None:
@@ -34,6 +35,8 @@ def main() -> None:
                         help="ordered tournament group sizes covering all candidates; requires --single-opening")
     parser.add_argument("--split-level-indices", type=int, nargs="+",
                         help="zero-based split levels instead of a prefix; requires --selector-arities")
+    parser.add_argument("--selector-layout", action="append", nargs=3, metavar=("COUNT", "ARITIES", "SPLITS"),
+                        help="override successive decisions, e.g. 4 4,4,16 0,1,2; repeat for additional runs")
     parser.add_argument("--indexed-ranks", action="store_true",
                         help="look up exact group winners by loss count; requires --selector-arities")
     parser.add_argument("--affine-moves", action="store_true",
@@ -44,6 +47,10 @@ def main() -> None:
                         help="replace first N binary split levels with Boolean carry comparisons")
     parser.add_argument("--packed-split-two-exchange", action="store_true",
                         help="use two exchanges per split comparison; requires --split-selector-levels > 0")
+    parser.add_argument("--dense-split-tables", action="store_true",
+                        help="use three-limb Boolean tables; requires --packed-split-two-exchange")
+    parser.add_argument("--dense-short-tables", action="store_true",
+                        help="use dense Boolean shares for eligible short floors; requires --single-opening")
     parser.add_argument("--compact-splits", action="store_true",
                         help="certify 14-bit differences for the packed selector prefix")
     parser.add_argument("--packed-values", action="store_true",
@@ -54,10 +61,18 @@ def main() -> None:
                         help="zero-based layers using Boolean score selectors; requires --indexed-probability")
     parser.add_argument("--paired-scores", action="store_true",
                         help="use paired score selectors in --boolean-layers")
+    parser.add_argument("--carry-scores", action="store_true",
+                        help="use carry score selectors in --boolean-layers instead of paired scores")
     parser.add_argument("--norm-tail-sites", nargs="+", choices=("pre", "post", "both", "none"),
                         help="joint RMSNorm tail sites per layer; requires --fused-decoder")
     parser.add_argument("--ranked-norm-tails", action="store_true",
                         help="rank exact RMSNorm corrections at every norm; requires --fused-decoder")
+    parser.add_argument("--staircase-norm-tails", action="store_true",
+                        help="use two-exchange RMSNorm at every norm; requires --fused-decoder")
+    parser.add_argument("--norm-layers", type=int, nargs="+",
+                        help="limit ranked or staircase RMSNorm tails to these zero-based decoder layers")
+    parser.add_argument("--folded-product", action="store_true",
+                        help="use a joint product lookup for eligible folded gates with ranked or staircase tails")
     parser.add_argument("--carry-mlp", action="store_true",
                         help="use exact carry circuits for eligible batched folded gates")
     parser.add_argument("--step-exchange-target", type=int,
@@ -69,6 +84,21 @@ def main() -> None:
     parser.add_argument("--transformed-only", action="store_true",
                         help="skip original WAN arm; still verify against its integer oracle")
     args = parser.parse_args()
+    runs = vars(args).pop("selector_layout")
+    if runs:
+        layouts = []
+        for count, arities, splits in runs:
+            try:
+                count = int(count)
+                layout = VocabularyArityLayout(tuple(map(int, arities.split(","))), tuple(map(int, splits.split(","))))
+            except ValueError:
+                parser.error("--selector-layout requires a count and two comma-separated integer lists")
+            if not 1 <= count <= min(64, args.decisions) - len(layouts):
+                parser.error("--selector-layout counts must be positive and fit the response")
+            layouts.extend([layout] * count)
+        if args.decisions > 64:
+            parser.error("--selector-layout supports at most 64 decisions")
+        args.selector_layouts = tuple(layouts) + (None,) * (args.decisions - len(layouts))
     if args.native_score and args.native_threads <= 0:
         parser.error("--native-score requires --native-threads > 0")
     if args.width == 16 and not args.single_opening:

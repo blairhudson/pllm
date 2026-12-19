@@ -37,24 +37,27 @@ from .shared_compact_prep import (
     _stream,
     _word_bytes,
 )
+from .shared_dense_floor import _DenseBooleanShare, dense_boolean_key_bytes
 from .shared_indexed import IndexedLookup, IndexedLookupSchedule, IndexedPartyInventory, _IndexedShare, issue_indexed_slot
 from .shared_mpc import BeaverTripleShare, ExactSessionAdmission, FssTruncationMaskShare, SharedMPCError
 from .shared_score_fusion import (
     ScoreFloorFusion, ScoreFusionDealer, ScoreFusionInventory, ScoreFusionSchedule, _MAX_HMAC_PER_ROLE, _SlotMaterial,
 )
 from .shared_wide import (
-    PACKED_SPLIT_TWO_EXCHANGE_METHOD,
+    DENSE_SPLIT_TWO_EXCHANGE_METHOD,
     WidePreprocessingInventory,
     WideSessionPreparation,
     _ARITHMETIC_DCF_METHODS,
     _COMPACT_PACKED_CONTROLS,
+    _DENSE_BOOLEAN,
     _DIRECT_METHODS,
     _PACKED,
     _PACKED_SPLIT_METHODS,
-    _PREDICATES,
-    _PREDICATE_NAMES,
     _SPLIT_METHODS,
+    _TWO_EXCHANGE_SPLIT_METHODS,
     _WideMask,
+    _split_array_shapes,
+    _split_key_specs,
 )
 
 _DENSE_PACKED = CompactPrepFormat(packed_controls=True)
@@ -172,7 +175,7 @@ class CycleLookups:
                 admission.session_id, admission.graph_digest, admission.schedule_digest, party,
             )
             for slot in self.fusion.slots:
-                shift = np.frombuffer(cursor.take(2 * slot.elements), dtype="<u2").copy().reshape(slot.active_shape)
+                shift = np.frombuffer(cursor.take(slot.shift_bytes), dtype="<u2").copy().reshape(slot.shift_shape)
                 shift.flags.writeable = False
                 fusion._material[slot.operation_id] = _SlotMaterial(
                     slot.fingerprint, shift, cursor.take(slot.key_bytes).tobytes(),
@@ -227,8 +230,11 @@ def _seeded_wide_sizes(slots, triples):
         if slot.method in _DIRECT_METHODS:
             mask_bytes += 24 * lanes
         elif slot.method in _SPLIT_METHODS:
-            product = 8 if slot.method == PACKED_SPLIT_TWO_EXCHANGE_METHOD else 0
-            mask_bytes += (24 + 9 * _PREDICATES + product) * lanes
+            predicates, products = _split_array_shapes(
+                slot.shape, two_exchange=slot.method in _TWO_EXCHANGE_SPLIT_METHODS,
+                dense_tables=slot.method == DENSE_SPLIT_TWO_EXCHANGE_METHOD,
+            )
+            mask_bytes += 24 * lanes + 9 * prod(predicates) + (8 * prod(products) if products is not None else 0)
         else:
             mask_bytes += 8 * sum(map(prod, _mask_shapes(slot))) + lanes
     return mask_bytes, 24 * sum(prod(shape) for _, shape in triples)
@@ -292,8 +298,10 @@ def _decode_wide_body(cursor, inventory, slots, triples, budget, *, seeded_layou
             raise SharedMPCError("wide preparation Boolean mask is invalid")
         return array
 
-    def key(gate, width, packed_point=False):
-        if packed_point:
+    def key(gate, width, method):
+        if method in (_DENSE_BOOLEAN, DENSE_SPLIT_TWO_EXCHANGE_METHOD):
+            return _DenseBooleanShare(session, gate, party, width, cursor.take(dense_boolean_key_bytes(width)).tobytes())
+        if method in (_PACKED, *_PACKED_SPLIT_METHODS):
             return _PackedPointShare(session, gate, party, width, cursor.take(packed_point_key_bytes(width)).tobytes())
         return _decode_key(cursor, session, gate, party, width, packed=True)
 
@@ -316,15 +324,20 @@ def _decode_wide_body(cursor, inventory, slots, triples, budget, *, seeded_layou
             continue
         if slot.method in _SPLIT_METHODS:
             value, shifted, sign = (words(shape, mask_source) for _ in range(3))
-            shape_bits = (*shape, _PREDICATES)
+            dense = slot.method == DENSE_SPLIT_TWO_EXCHANGE_METHOD
+            shape_bits, shape_products = _split_array_shapes(
+                shape, two_exchange=slot.method in _TWO_EXCHANGE_SPLIT_METHODS, dense_tables=dense,
+            )
             boolean, ring = bits(shape_bits), words(shape_bits, mask_source)
-            product_share = words(shape, mask_source) if slot.method == PACKED_SPLIT_TWO_EXCHANGE_METHOD else None
+            product_share = words(shape_products, mask_source) if shape_products is not None else None
+            specs = _split_key_specs(slot.bits, dense_tables=dense)
             keys = tuple(
-                key(f"{name}.{lane}.{predicate}", slot.low_bits, slot.method in _PACKED_SPLIT_METHODS)
-                for lane in range(prod(shape)) for predicate in _PREDICATE_NAMES
+                key(f"{name}.{lane}.{predicate}", width, slot.method)
+                for lane in range(prod(shape)) for predicate, width in specs
             )
             mask = _WideMask(
                 *identity, budget, value, shifted, sign, boolean, ring, keys, product_share=product_share, bits=slot.bits,
+                dense_tables=dense,
             )
             try:
                 inventory._stage_wide(mask)
@@ -335,11 +348,11 @@ def _decode_wide_body(cursor, inventory, slots, triples, budget, *, seeded_layou
             value, shifted, sign, ring, high = (words(dims, mask_source) for dims in _mask_shapes(slot))
             boolean = bits(shape)
             width = slot.low_bits or slot.bits
-            keys = tuple(key(f"{name}.{lane}", width, slot.method == _PACKED) for lane in range(prod(shape)))
+            keys = tuple(key(f"{name}.{lane}", width, slot.method) for lane in range(prod(shape)))
             mask = FssTruncationMaskShare(
                 *identity, slot.bits, budget, value, shifted, sign, keys, boolean, ring, width, high,
             )
-            if slot.method == _PACKED:
+            if slot.method in (_PACKED, _DENSE_BOOLEAN):
                 try:
                     inventory._stage_packed(mask)
                 except BaseException:
@@ -352,7 +365,8 @@ def _decode_wide_body(cursor, inventory, slots, triples, budget, *, seeded_layou
         key_bytes += size
         if slot.method in (_PACKED, *_PACKED_SPLIT_METHODS):
             discarded += size
-        prefixes += sum(k.expanded_bytes for k in keys)
+        if slot.method not in (_DENSE_BOOLEAN, DENSE_SPLIT_TWO_EXCHANGE_METHOD):
+            prefixes += sum(k.expanded_bytes for k in keys)
     for name, shape in triples:
         a, b, c = (words(shape, triple_source) for _ in range(3))
         if seeded_layout is not None and party == 1:
@@ -411,6 +425,12 @@ def _encode_wide_body(inventory, slots, triples, *, consume=True, omit_masks=Fal
             continue
         keys = mask.keys if slot.method in _SPLIT_METHODS else mask.comparison_keys
         for key in keys:
+            if isinstance(key, _DenseBooleanShare):
+                encoded = key._take_body() if consume else key._body
+                if encoded is None:
+                    raise SharedMPCError("dense Boolean key is unavailable for delivery")
+                payload.extend(encoded)
+                continue
             if isinstance(key, _PackedPointShare):
                 encoded = key._take_delivery_body() if consume else key._body
                 if encoded is None:

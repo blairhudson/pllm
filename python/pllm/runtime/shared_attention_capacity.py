@@ -20,19 +20,25 @@ if TYPE_CHECKING:
 
 def key_reduced_vocabulary_plan(
     plan: VocabularyFeedbackPlan, *, packed_values: bool = True, indexed_probability: bool = True,
-    boolean_layers: tuple[int, ...] | None = None,
+    boolean_layers: tuple[int, ...] | None = None, boolean_encoding: str | None = None,
+    validate: bool = True,
 ) -> VocabularyFeedbackPlan:
     """Opt in after interval decoder fusion; preserve the public head and original floors.
 
     ``boolean_layers`` selects zero-based decoder layers that trade continuation
     exchanges for smaller score keys. ``None`` selects all indexed layers.
+    ``validate=False`` defers graph admission to an enclosing transform.
     """
-    from .shared_attention import _SERIAL_BOOLEAN_ENCODING
+    from .shared_attention import _SERIAL_BOOLEAN_ENCODING, _SERIAL_SCORE_ENCODINGS
     from .shared_vocabulary_feedback import VocabularyFeedbackPlan
 
     if (
         not isinstance(plan, VocabularyFeedbackPlan) or not plan.vocabulary.single_opening
         or type(packed_values) is not bool or type(indexed_probability) is not bool
+        or type(validate) is not bool
+        or (boolean_encoding is not None and (
+            type(boolean_encoding) is not str or boolean_encoding not in _SERIAL_SCORE_ENCODINGS
+        ))
         or any(
             layer.attention.score_method != "fusion"
             or layer.attention.reciprocal_method != "indexed_interval"
@@ -42,6 +48,8 @@ def key_reduced_vocabulary_plan(
         )
     ):
         raise SharedMPCError("attention key reduction requires interval vocabulary decoding")
+    if boolean_encoding is None:
+        boolean_encoding = _SERIAL_BOOLEAN_ENCODING
     layers = plan.layers
     if boolean_layers is None:
         boolean_layers = tuple(range(len(layers))) if indexed_probability else ()
@@ -53,11 +61,12 @@ def key_reduced_vocabulary_plan(
         layers = tuple(replace(
             layer, attention=replace(
                 layer.attention, reciprocal_method="indexed", probability_method="serial_indexed",
-                score_fusion_encoding=_SERIAL_BOOLEAN_ENCODING if index in boolean_layers else "interval",
+                score_fusion_encoding=boolean_encoding if index in boolean_layers else "interval",
             ),
         ) for index, layer in enumerate(layers))
     reduced = replace(plan, layers=layers, packed_attention_values=packed_values)
-    reduced.graph_fingerprint()
+    if validate:
+        reduced.graph_fingerprint()
     return reduced
 
 
@@ -201,7 +210,8 @@ def check_packed_attention_floors(
 ) -> None:
     """Check the committed packed variant before any attention openings."""
     from .shared_wide import (
-        PACKED_SPLIT_TWO_EXCHANGE_METHOD, WideComputeParty, WidePreprocessingInventory, _split_payload_bytes,
+        DENSE_SPLIT_TWO_EXCHANGE_METHOD, WideComputeParty, WidePreprocessingInventory,
+        _TWO_EXCHANGE_SPLIT_METHODS, _split_payload_bytes, dense_split_widths,
     )
 
     source = party.preprocessing
@@ -217,12 +227,13 @@ def check_packed_attention_floors(
     slots = {slot.operation_id: slot for slot in admission.slots if slot.operation_id in floors}
     for name, shape in floors.items():
         slot = slots.get(name)
-        if slot is None or (slot.method, slot.shape, slot.bits, slot.low_bits) != (
-            PACKED_SPLIT_TWO_EXCHANGE_METHOD, shape, 16, 8,
-        ):
+        dense = slot is not None and slot.method == DENSE_SPLIT_TWO_EXCHANGE_METHOD
+        low_bits = dense_split_widths(16)[0] if dense else 8
+        if (slot is None or slot.method not in _TWO_EXCHANGE_SPLIT_METHODS
+                or (slot.shape, slot.bits, slot.low_bits) != (shape, 16, low_bits)):
             raise SharedMPCError("packed attention value floor differs from admission")
         source._require_wide(name, shape, 16)
         if prod(shape) > party.max_opening_elements or _split_payload_bytes(
-            source.session_id, name, source.party, shape, two_exchange=True,
+            source.session_id, name, source.party, shape, two_exchange=True, dense_tables=dense,
         ) > peer.max_payload_bytes:
             raise SharedMPCError("packed attention value floor exceeds peer opening limits")

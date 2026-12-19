@@ -20,11 +20,13 @@ from .shared_score_fusion_interval import MAX_INTERVAL_BITS
 RMSNormLookupMethod = Literal[
     "inverse_dense", "inverse_interval", "square_inverse_interval", "inverse_mean_interval",
     "inverse_auto_interval", "square_inverse_tail_interval", "square_inverse_ranked_tail_interval",
+    "square_staircase_tail_interval",
 ]
 
 _METHODS = (
     "inverse_dense", "inverse_interval", "square_inverse_interval", "inverse_mean_interval",
     "inverse_auto_interval", "square_inverse_tail_interval", "square_inverse_ranked_tail_interval",
+    "square_staircase_tail_interval",
 )
 _MAX_TABLE_VALUES = 1024
 
@@ -34,7 +36,9 @@ def uses_square_lookup(method: RMSNormLookupMethod | None) -> bool:
 
 
 def uses_joint_tail_lookup(method: RMSNormLookupMethod | None) -> bool:
-    return method in ("square_inverse_tail_interval", "square_inverse_ranked_tail_interval")
+    return method in (
+        "square_inverse_tail_interval", "square_inverse_ranked_tail_interval", "square_staircase_tail_interval",
+    )
 
 
 def check_norm_lookup_method(method: RMSNormLookupMethod | None, *, staircase: bool) -> None:
@@ -71,13 +75,18 @@ class _NormLookups:
                 raise SharedMPCError("RMSNorm square lookup exceeds its supported signed domain")
             values = tuple(x * x // scale for x in range(-signed_bound, signed_bound + 1))
             square = slot("square_lookup", -signed_bound, values, prod(shape))
-        if thresholds:
+        values = []
+        if thresholds or method == "square_staircase_tail_interval":
             changes = dict(zip(thresholds, differences, strict=True))
             current = last - sum(differences)
-            values = []
             for index in range(index_bound + 1):
                 current += changes.get(index, 0)
                 values.append(current)
+        if method == "square_staircase_tail_interval":
+            assert isinstance(square, IntervalIndexedLookup)
+            square, tail = _NormTailLookup.compile_staircase(square, signed_bound, weight, tuple(values), prefix)
+            return cls(square, None, tail)
+        if thresholds:
             inverse = slot("staircase_lookup", 0, tuple(values), prod(shape[:-1]))
         tail = None
         if uses_joint_tail_lookup(method):
@@ -138,12 +147,37 @@ def _ranked_tail_rows(
     return IndexedTableRow(row.origin, tuple(ranks[profile] for profile in profiles)), table_type(0, values), len(ranks)
 
 
+@lru_cache(maxsize=32)
+def _staircase_tail_row(
+    scale: int, bound: int, inverses: tuple[int, ...], weight: int,
+) -> tuple[int, IndexedTableRow, IndexedTableRow]:
+    # Rank x by its complete correction function over the staircase plateaus.
+    # Lay out each profile contiguously so a plateau change is charged once
+    # per profile regardless of how many sum codes belong to that plateau.
+    linear = round(Fraction(weight * max(inverses), scale * scale))
+    distinct = tuple(dict.fromkeys(inverses))
+    by_inverse = {value: index for index, value in enumerate(distinct)}
+    profiles = tuple(
+        tuple((x * inverse // scale) * weight // scale - linear * x for inverse in distinct)
+        for x in range(-bound, bound + 1)
+    )
+    unique = tuple(dict.fromkeys(profiles))
+    ranks = {profile: rank for rank, profile in enumerate(unique)}
+    if len(unique) * len(inverses) > 1 << MAX_INTERVAL_BITS:
+        raise SharedMPCError("RMSNorm staircase tail exceeds the interval domain limit")
+    indices = tuple(by_inverse[inverse] for inverse in inverses)
+    values = tuple(profile[index] for profile in unique for index in indices)
+    table_type = IntervalOnlyTableRow if len(values) > 1 else IndexedTableRow
+    return linear, IndexedTableRow(-bound, tuple(ranks[profile] for profile in profiles)), table_type(0, values)
+
+
 @dataclass(frozen=True, slots=True)
 class _NormTailLookup:
     slot: IntervalIndexedLookup
     stride: int | tuple[int, ...]
     inverse_origin: int
     linear: tuple[int, ...]
+    staircase_stride: int = 0
 
     @classmethod
     def compile(
@@ -162,6 +196,32 @@ class _NormTailLookup:
             f"{prefix}.tail_lookup", (1, prod(shape[:-1]), shape[-1], 1), scale, scale, rows,
         )
         return cls(slot, stride, low, linear)
+
+    @classmethod
+    def compile_staircase(
+        cls, square: IntervalIndexedLookup, bound: int, weight: tuple[int, ...],
+        inverses: tuple[int, ...], prefix: str,
+    ) -> tuple[IntervalIndexedLookup, _NormTailLookup]:
+        scale = square.input_scale
+        linear, ranks, rows = [], [], []
+        words = 0
+        for value in weight:
+            slope, rank, row = _staircase_tail_row(scale, bound, inverses, value)
+            words += len(row.values)
+            if words > _MAX_INTERVAL_TABLE_WORDS:
+                raise SharedMPCError("RMSNorm staircase tail exceeds the public table size limit")
+            linear.append(slope)
+            ranks.append(rank)
+            rows.append(row)
+        shape = (1, square.shape[1] // len(weight), len(weight), 1)
+        square = IntervalIndexedLookup(
+            square.operation_id, shape, scale, scale, square.rows * len(weight), additional_columns=(tuple(ranks),),
+        )
+        tail = IntervalIndexedLookup(
+            f"{prefix}.staircase_tail_lookup", shape, scale, scale, tuple(rows), prefix_work_bound=True,
+            forced_prefix_work_bound=any(isinstance(row, IntervalOnlyTableRow) for row in rows),
+        )
+        return square, cls(tail, 0, 0, tuple(linear), staircase_stride=len(inverses))
 
     def rank_square(self, square: IntervalIndexedLookup) -> tuple[IntervalIndexedLookup, _NormTailLookup]:
         assert isinstance(self.stride, int)
@@ -183,14 +243,20 @@ class _NormTailLookup:
     ) -> SharedTensor:
         runtime = party.runtime
         base = self.slot.operation_id
-        offset = runtime.add_public(inverse, -self.inverse_origin, f"{base}.offset")
-        if rank is None:
+        if self.staircase_stride:
+            assert rank is not None
+            block = runtime.mul_public(rank, self.staircase_stride, f"{base}.block")
+            offset = runtime.broadcast_last(inverse, value.shape[-1], f"{base}.broadcast")
+            index = runtime.add(block, offset, f"{base}.index")
+        elif rank is None:
             assert isinstance(self.stride, int)
+            offset = runtime.add_public(inverse, -self.inverse_origin, f"{base}.offset")
             upper = runtime.mul_public(offset, self.stride, f"{base}.upper")
             upper = runtime.broadcast_last(upper, value.shape[-1], f"{base}.broadcast")
             index = runtime.add(value, upper, f"{base}.index")
         else:
             assert isinstance(self.stride, tuple)
+            offset = runtime.add_public(inverse, -self.inverse_origin, f"{base}.offset")
             upper = runtime.broadcast_last(offset, value.shape[-1], f"{base}.broadcast")
             upper = runtime.mul_public_tensor(upper, self.stride, f"{base}.upper")
             index = runtime.add(rank, upper, f"{base}.index")

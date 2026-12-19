@@ -138,6 +138,7 @@ class IntervalIndexedLookup(IndexedLookup):
 
     additional_columns: tuple[tuple[IndexedTableRow, ...], ...] = field(default=(), kw_only=True)
     prefix_work_bound: bool = field(default=False, kw_only=True)
+    forced_prefix_work_bound: bool = field(default=False, kw_only=True)
     _changes: tuple[tuple[tuple[tuple[int, int], ...], ...] | None, ...] = field(init=False, repr=False)
 
     @classmethod
@@ -148,8 +149,10 @@ class IntervalIndexedLookup(IndexedLookup):
 
     def __post_init__(self) -> None:
         IndexedLookup.__post_init__(self)
-        if (type(self.prefix_work_bound) is not bool
-                or type(self.additional_columns) is not tuple or len(self.additional_columns) > 31
+        if (type(self.prefix_work_bound) is not bool or type(self.forced_prefix_work_bound) is not bool
+                or (self.forced_prefix_work_bound and not self.prefix_work_bound)):
+            raise SharedMPCError("indexed interval work bound options are invalid")
+        if (type(self.additional_columns) is not tuple or len(self.additional_columns) > 31
                 or any(type(column) is not tuple or len(column) != len(self.rows)
                        for column in self.additional_columns)):
             raise SharedMPCError("indexed interval vector columns are invalid")
@@ -191,6 +194,8 @@ class IntervalIndexedLookup(IndexedLookup):
     def admission_fingerprint(self) -> str:
         # Accounting does not change the consumed key or output. Commit it
         # in the admission, while the runtime still verifies table identity.
+        if self.forced_prefix_work_bound:
+            return _digest(["pllm.cyclic-table-forced-prefix-work.v1", self.fingerprint])
         if self.prefix_work_bound:
             return _digest(["pllm.cyclic-table-prefix-work.v1", self.fingerprint])
         return self.fingerprint
@@ -212,12 +217,13 @@ class IntervalIndexedLookup(IndexedLookup):
             if changes is None:
                 continue
             bits = row.domain.bit_length() - 1
-            # Interval-only rows keep their stricter work charge. Ordinary
-            # rows run one public suffix trie per output in both executors.
-            if not self.prefix_work_bound or isinstance(row, IntervalOnlyTableRow):
-                per_lane += 3 * bits * sum(len(column) + 1 for column in changes)
-            else:
+            # Both executors run one public suffix trie per output. Keep the
+            # legacy interval-only charge unless explicitly opted in.
+            prefix = self.forced_prefix_work_bound if isinstance(row, IntervalOnlyTableRow) else self.prefix_work_bound
+            if prefix:
                 per_lane += sum(interval_evaluation_hmac_bound(bits, len(column) + 1) for column in changes)
+            else:
+                per_lane += 3 * bits * sum(len(column) + 1 for column in changes)
         return prod(self.shape[:2]) * per_lane
 
 

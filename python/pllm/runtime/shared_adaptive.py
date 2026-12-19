@@ -11,6 +11,7 @@ from math import prod
 from typing import TYPE_CHECKING
 
 from .shared_compact_fss import arithmetic_body_bytes, packed_point_key_bytes
+from .shared_dense_floor import DENSE_BOOLEAN_MAX_BITS, dense_boolean_key_bytes
 from .shared_mpc import ExactSessionSlot, SharedMPCError
 
 if TYPE_CHECKING:
@@ -97,11 +98,13 @@ class _Encoding:
 
 def _encodings(
     slot: ExactSessionSlot, policy: AdaptiveComparisonPolicy, *, pack_short_controls: bool = False,
+    dense_short_tables: bool = False,
 ) -> tuple[_Encoding, ...]:
     bits, lanes = slot.bits, prod(slot.shape)
     prefix_bytes = ((1 << bits) + 7) // 8
     compact = arithmetic_body_bytes(bits, lanes, packed_controls=pack_short_controls)
-    packed = lanes * packed_point_key_bytes(bits)
+    dense_boolean = dense_short_tables and bits <= DENSE_BOOLEAN_MAX_BITS
+    packed = lanes * (dense_boolean_key_bytes(bits) if dense_boolean else packed_point_key_bytes(bits))
     dense = lanes * (8 << bits)
     encodings = []
     for name, keys, arrays, ready_keys, cpu_ns, extra_openings in (
@@ -126,6 +129,7 @@ def allocate_short_floors(
     max_key_bytes: int,
     max_body_bytes: int,
     pack_short_controls: bool = False,
+    dense_short_tables: bool = False,
 ) -> tuple[set[str], set[str], set[str]]:
     """Allocate whole slots; each direct slot saves one sequential exchange.
 
@@ -137,7 +141,9 @@ def allocate_short_floors(
     """
     policy = _POLICY.get()
     options = {
-        slot.operation_id: _encodings(slot, policy, pack_short_controls=pack_short_controls)
+        slot.operation_id: _encodings(
+            slot, policy, pack_short_controls=pack_short_controls, dense_short_tables=dense_short_tables,
+        )
         for slot in slots
     }
     global_schedule = _GLOBAL_SCHEDULE.get()
