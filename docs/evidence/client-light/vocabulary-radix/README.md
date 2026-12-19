@@ -44,6 +44,55 @@ and `[179, 93, 91]` at 8, 32 and 256 candidates, respectively. The regressions
 also exercise earliest-index ties in both record layouts and verify retirement
 when a continued projection share has an invalid scale.
 
+## Replenished 256-candidate responses
+
+Each arm started with one READY response and ran two fresh **execute → retire
+→ refill** cycles. The trusted local dealer serialized both role-bound records
+before paced TCP delivery. Holders expanded their own records offline.
+Authenticated loopback peers then consumed every entry, closed, and retired
+before refill. Both dealer and peer links enforced 30 ms RTT and shared
+100 Mbps download / 40 Mbps upload per party. The final replacement was burned
+when the harness closed.
+
+| Decisions / response | Arm | Stocked TPS | Replenished TPS | Cold TPS | Duplex rounds / response | Dealer TCP B | Peer TCP B | Combined TCP B |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 3 | Radix | 0.444 | 0.363 | 0.333 | 396 | 2,405,824 | 629,732 | 3,035,556 |
+| 3 | Radix + precompute | 0.475 | 0.386 | 0.353 | 372 | 2,559,904 | 738,364 | 3,298,268 |
+| 11 | Radix | 0.441 | 0.330 | 0.291 | 1,452 | 10,082,952 | 2,433,684 | 12,516,636 |
+| 11 | Radix + precompute | 0.482 | 0.353 | 0.310 | 1,332 | 10,853,352 | 2,976,660 | 13,830,012 |
+| 11 | Radix, native ×4 | 0.421 | 0.387 | 0.368 | 1,452 | 10,082,952 | 2,433,684 | 12,516,636 |
+| 11 | Radix + precompute, native ×4 | 0.449 | **0.411** | 0.394 | 1,332 | 10,853,352 | 2,976,660 | 13,830,012 |
+
+Stocked TPS includes peer setup, handshake, execution, inline oracle checks
+and teardown. Replenished TPS also charges two complete replacement fills:
+dealer issuance, encoding, delivery and holder expansion. Cold TPS additionally
+charges the initial fill. TCP columns total both cycles and their replacement
+fills, excluding the initial fill. Client shares stayed in process and are
+counted separately as payload bytes. Public fixture, plan construction and
+oracle generation precede the cycle timers. Rows without a native thread count
+used Python point-key expansion (`--native-threads 0`).
+
+All decisions matched the independent integer oracle exactly for token,
+embedding and both layers' resident KV. The [three-decision run](cycle-rtt30-3.json)
+saved 12 duplex rounds per continuation and used 38,520 additional material
+bytes per party with precomputation. The [11-decision run](cycle-rtt30-11.json)
+saved 120 rounds per response and increased replenished throughput by 6.7%,
+with 10.5% more combined TCP bytes. Both 11-decision arms fit the 2 MiB key
+cap: 1,922,513 B per party for radix and 1,883,753 B with precomputation.
+At 12 decisions, local admission rejected the matched radix baseline
+(2,131,120 B per party) but admitted precomputation (2,088,484 B).
+
+[Four native expansion threads](cycle-rtt30-native4-11.json) cut holder
+expansion across the two precomputed replacement fills from 13.25 s to
+1.33 s. Peer execution, including setup and teardown, took 48.97 of 53.57 s
+in the native run, up from 45.66 s in the Python run. Both used 120 exchanges
+per continuation and identical TCP byte counts. The comparison keys alone
+accounted for 1,323,960 of 1,883,753 B per party. All eight 11-decision
+responses produced identical token, embedding and KV sequences.
+
+Packet replay, wrong-holder delivery, partial delivery failure and interrupted
+responses are covered by `tests/test_shared_vocabulary_cycle.py`.
+
 ## Larger schedules
 
 Measured locally at admission only, without issuing material. At 256 candidates
@@ -60,4 +109,7 @@ Run from a standard native-enabled PLLM development environment:
 ```sh
 uv run --no-sync python examples/benchmarks/client_light_vocabulary_radix.py --native-threads 4
 uv run --no-sync python examples/benchmarks/client_light_vocabulary_radix.py --admission-only
+PYTHONPATH=python uv run --no-sync python examples/benchmarks/client_light_vocabulary_cycle.py
+PYTHONPATH=python uv run --no-sync python examples/benchmarks/client_light_vocabulary_cycle.py --decisions 11
+PYTHONPATH=python uv run --no-sync python examples/benchmarks/client_light_vocabulary_cycle.py --decisions 11 --native-threads 4
 ```

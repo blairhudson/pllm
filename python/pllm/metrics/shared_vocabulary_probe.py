@@ -77,7 +77,7 @@ def _hash_rows(rows):
     return digest.hexdigest()
 
 
-def _verify_choice(tokens, embeddings, peers, generation, plan, expected, consumed):
+def _verify_choice(tokens, embeddings, peers, generation, plan, expected, reference_embedding, consumed):
     left = peers[0].state
     token = reconstruct_token(
         *tokens, vocabulary_size=plan.candidates, expected_commitment_digest=bytes.fromhex(left.commitment.digest),
@@ -87,7 +87,7 @@ def _verify_choice(tokens, embeddings, peers, generation, plan, expected, consum
     if token != expected or any(t.scale != plan.embedding_scale for t in embeddings):
         raise SharedMPCError("vocabulary decision or embedding scale differs from clear oracle")
     actual = reconstruct(*embeddings).view(np.int64)
-    np.testing.assert_array_equal(actual, plan.embeddings[None, expected:expected + 1])
+    np.testing.assert_array_equal(actual, reference_embedding)
     return dict(token=token, embedding_sha256=_hash_rows([actual]))
 
 
@@ -168,7 +168,7 @@ async def measure_vocabulary_selection(
         expected = int(np.argmax(logits[0]))
         verified = _verify_choice(
             tuple(r.token for r in results), tuple(r.embedding for r in results), peers,
-            generation, plan, expected, set(),
+            generation, plan, expected, plan.embeddings[None, expected:expected + 1], set(),
         )
         if plan.projected_embeddings is not None:
             projected = reconstruct(*(r.projected_embedding for r in results)).view(np.int64)
@@ -187,40 +187,42 @@ async def measure_vocabulary_selection(
     )
 
 
-async def measure_vocabulary_feedback(
-    link: LinkConditions, plan: VocabularyFeedbackPlan, prompt: np.ndarray, *, native_threads: int = 0,
-) -> dict:
-    """Time prompt plus consecutive decode with only one client input share row."""
+def _validate_feedback_prompt(plan, prompt):
     first = plan.layers[0]
     if (prompt.dtype != np.int64 or prompt.shape != (1, 1, plan.head_weight.shape[1])
             or prompt.min() < -first.input_bound or prompt.max() > first.input_bound):
         raise SharedMPCError("generated vocabulary prompt violates first layer input contract")
-    expected = list(_feedback_oracle(plan, prompt))
-    runners = []
-    consumed = set()
 
-    def prepare(dealer, index):
-        return dealer.split(prompt, "prompt", scale=first.attention.scale) if index == 0 else (None, None)
 
-    async def execute(parties, index, inputs):
+class _VocabularyFeedbackExecution:
+    """Run both holders and check every committed step against the integer oracle."""
+
+    def __init__(self, plan, expected):
+        self.plan = plan
+        self.expected = expected
+        self.runners = []
+        self.consumed = set()
+
+    async def execute(self, parties, index, inputs):
         if index == 0:
             for party in parties:
-                runners.append(NetworkVocabularyFeedback(party, plan))
+                self.runners.append(NetworkVocabularyFeedback(party, self.plan))
         async with asyncio.TaskGroup() as group:
             tasks = [
                 group.create_task(runner.run(prompt_share))
-                for runner, prompt_share in zip(runners, inputs, strict=True)
+                for runner, prompt_share in zip(self.runners, inputs, strict=True)
             ]
         return tuple(task.result() for task in tasks)
 
-    def verify(index, tokens):
-        reference_token, _, reference_cache = expected[index]
+    def verify(self, index, tokens):
+        reference_token, reference_embedding, reference_cache = self.expected[index]
         stop = index + 1
+        runners = self.runners
         if any(runner.position != stop for runner in runners):
             raise SharedMPCError("vocabulary feedback lost its resident decode position")
         metrics = _verify_choice(
             tokens, tuple(r.feedback_tensor() for r in runners), tuple(r.party.peer for r in runners),
-            f"vocabulary.{stop}", plan.vocabulary, reference_token, consumed,
+            f"vocabulary.{stop}", self.plan.vocabulary, reference_token, reference_embedding, self.consumed,
         )
         cache = []
         for (left, right), reference in zip(zip(*(r.cache_tensors() for r in runners), strict=True),
@@ -232,16 +234,32 @@ async def measure_vocabulary_feedback(
                     kv_sha256=_hash_rows(cache), token_share_payload_bytes=sum(len(t.pack()) for t in tokens),
                     projected_rows_by_layer=runners[0].projected_rows, **metrics)
 
+    def cancel(self):
+        for runner in self.runners:
+            runner.cancel()
+
+
+async def measure_vocabulary_feedback(
+    link: LinkConditions, plan: VocabularyFeedbackPlan, prompt: np.ndarray, *, native_threads: int = 0,
+) -> dict:
+    """Time prompt plus consecutive decode with only one client input share row."""
+    _validate_feedback_prompt(plan, prompt)
+    execution = _VocabularyFeedbackExecution(plan, tuple(_feedback_oracle(plan, prompt)))
+
+    def prepare(dealer, index):
+        scale = plan.layers[0].attention.scale
+        return dealer.split(prompt, "prompt", scale=scale) if index == 0 else (None, None)
+
     try:
         started = perf_counter()
         graph, schedules, comparisons = plan.graph(), plan.schedule(), plan.comparison_schedule()
         local_schedule_seconds = perf_counter() - started
         measured = await _measure_vocabulary_steps(
-            link, graph, schedules, comparisons, prepare, execute, verify, native_threads=native_threads,
+            link, graph, schedules, comparisons, prepare, execution.execute, execution.verify,
+            native_threads=native_threads,
         )
     finally:
-        for runner in runners:
-            runner.cancel()
+        execution.cancel()
     return dict(arm="resident_feedback", algorithm=plan.vocabulary.algorithm,
                 precompute_embeddings=plan.precompute_embeddings, local_schedule_seconds=local_schedule_seconds,
                 prompt_share_value_bytes=2 * prompt.nbytes,

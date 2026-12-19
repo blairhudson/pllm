@@ -20,7 +20,9 @@ the independent oracle precede timing; each execution checks the oracle inline.
 **64 binary decisions reached 3.762 replenished TPS, 48 peak exchanges per
 pair and 1,546,187 key bytes per party.** This is a generated width-four,
 two-layer fixture. The speedup depends on a property of its quantized
-weights and public bounds; it does not establish vocabulary-scale throughput.
+weights and public bounds. The separate [256-candidate private vocabulary
+benchmark](../vocabulary-radix/#replenished-256-candidate-responses) reached
+0.411 replenished TPS at 11 decisions.
 
 `--precompute-layer` checks each pair independently. It bounds the prompt
 projection, both possible feedback values and all prior token histories,

@@ -333,11 +333,26 @@ def prepare_fast_vocabulary_steps(
     the standard opening budget and distribute only the corresponding
     inventory to each holder.
     """
-    admission, issued_stages, entries, rounds = _admit_fast_vocabulary_steps(
-        dealer, graph_digest, stages, comparisons,
+    admission, inventories, steps = _issue_fast_vocabulary_steps(
+        dealer, _admit_fast_vocabulary_steps(dealer, graph_digest, stages, comparisons),
     )
-    session = dealer.session_id
-    inventories = tuple(FastVocabularyInventory(session, party, capacity=entries) for party in (0, 1))
+    try:
+        for inventory in inventories:
+            inventory.bind_exact_admission(admission)
+    except BaseException:
+        for inventory in inventories:
+            inventory.cancel()
+        raise
+    return admission, inventories, steps
+
+
+def _issue_fast_vocabulary_steps(
+    dealer: ReferenceDealer, admitted, inventory_type: type[FastVocabularyInventory] = FastVocabularyInventory,
+) -> tuple[ExactSessionAdmission, tuple[FastVocabularyInventory, ...], tuple[VocabularyPreparedStep, ...]]:
+    admission, issued_stages, entries, rounds = admitted
+    inventories = tuple(
+        inventory_type(dealer.session_id, party, capacity=entries) for party in (0, 1)
+    )
     steps = []
     try:
         for slots, carries, core, radix, fast, quotes in issued_stages:
@@ -361,8 +376,6 @@ def prepare_fast_vocabulary_steps(
                 or sum(s.material.key_bytes for s in steps) != admission.per_party_key_bytes
                 or sum(s.rounds for s in steps) != rounds):
             raise SharedMPCError("fast vocabulary material differs from admission")
-        for inventory in inventories:
-            inventory.bind_exact_admission(admission)
     except BaseException:
         for inventory in inventories:
             inventory.cancel()
