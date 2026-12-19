@@ -1,0 +1,2653 @@
+{
+  "schema": "pllm.shared_vocabulary_cycle_probe.v1",
+  "candidates": 256,
+  "decisions_per_response": 16,
+  "width": 16,
+  "cycles_per_arm": 2,
+  "native_threads": 4,
+  "conditions": {
+    "schema": "pllm.wan_conditions.v1",
+    "download_mbps": 100.0,
+    "upload_mbps": 40.0,
+    "parties": [],
+    "role_parties": []
+  },
+  "rtt_ms": 30,
+  "parity_verified": true,
+  "native_score": true,
+  "scope": "generated two-layer width-16 decoder; trusted local dealer; role-bound records and authenticated peer sessions over paced TCP; client shares in process; integer oracle outside peer timers",
+  "refusals": [
+    {
+      "algorithm": "radix_fss",
+      "precompute_embeddings": false,
+      "candidates": 256,
+      "decisions": 16,
+      "required_masks_per_party": 12272,
+      "error": "fast vocabulary exceeds aggregate preprocessing budget with stock floors: 3028788/2097152 key bytes, 3972020/8388608 body bytes, 12272/16384 masks per party"
+    },
+    {
+      "algorithm": "radix_fss",
+      "precompute_embeddings": true,
+      "candidates": 256,
+      "decisions": 16,
+      "required_masks_per_party": 11792,
+      "error": "fast vocabulary exceeds aggregate preprocessing budget with stock floors: 2970648/2097152 key bytes, 4260920/8388608 body bytes, 11792/16384 masks per party"
+    },
+    {
+      "algorithm": "tree",
+      "precompute_embeddings": false,
+      "candidates": 256,
+      "decisions": 24,
+      "required_masks_per_party": 20692,
+      "error": "exact session aggregate opening budget exceeded"
+    },
+    {
+      "algorithm": "radix_fss",
+      "precompute_embeddings": false,
+      "candidates": 256,
+      "decisions": 24,
+      "required_masks_per_party": 20692,
+      "error": "fast vocabulary exceeds aggregate preprocessing budget before stock floors: 2888640/2097152 key bytes, 3899520/8388608 body bytes, 6120/16384 masks per party"
+    },
+    {
+      "algorithm": "radix_fss",
+      "precompute_embeddings": true,
+      "candidates": 256,
+      "decisions": 24,
+      "required_masks_per_party": 19956,
+      "error": "fast vocabulary exceeds aggregate preprocessing budget before stock floors: 2888640/2097152 key bytes, 4455936/8388608 body bytes, 6120/16384 masks per party"
+    }
+  ],
+  "arms": [
+    {
+      "algorithm": "radix_fss",
+      "precompute_embeddings": true,
+      "public_precompute_seconds": 0.41383499978110194,
+      "public_schedule_seconds": 0.07438454171642661,
+      "initial": {
+        "session_id": "0fb4d59ed183417e82df3de2eb2181a6",
+        "schedule_digest": "267c0ef044db3d4001ec6e0ffd31eefc95eebd9e52cb067c5e94d85651b61fdc",
+        "dealer_issue_and_encode_seconds": 0.4107563327997923,
+        "dealer_delivery": {
+          "seconds": 1.1210132082924247,
+          "first_frame_ready_seconds": 0.058669124729931355,
+          "dealer_role": "anchor",
+          "transfers": [
+            {
+              "destination": "party-0",
+              "encoded_bytes": 2734529,
+              "tcp_stream_bytes": 2734597,
+              "seconds": 1.179682333022356,
+              "steps": [
+                {
+                  "step": 0,
+                  "final": false,
+                  "encoded_bytes": 109902,
+                  "tcp_stream_bytes": 109906,
+                  "arrived_seconds": 0.11373883299529552
+                },
+                {
+                  "step": 1,
+                  "final": false,
+                  "encoded_bytes": 118266,
+                  "tcp_stream_bytes": 118270,
+                  "arrived_seconds": 0.1673379996791482
+                },
+                {
+                  "step": 2,
+                  "final": false,
+                  "encoded_bytes": 120810,
+                  "tcp_stream_bytes": 120814,
+                  "arrived_seconds": 0.21777249965816736
+                },
+                {
+                  "step": 3,
+                  "final": false,
+                  "encoded_bytes": 123354,
+                  "tcp_stream_bytes": 123358,
+                  "arrived_seconds": 0.2657032497227192
+                },
+                {
+                  "step": 4,
+                  "final": false,
+                  "encoded_bytes": 125898,
+                  "tcp_stream_bytes": 125902,
+                  "arrived_seconds": 0.3180539580062032
+                },
+                {
+                  "step": 5,
+                  "final": false,
+                  "encoded_bytes": 128442,
+                  "tcp_stream_bytes": 128446,
+                  "arrived_seconds": 0.36805758299306035
+                },
+                {
+                  "step": 6,
+                  "final": false,
+                  "encoded_bytes": 130986,
+                  "tcp_stream_bytes": 130990,
+                  "arrived_seconds": 0.4261561669409275
+                },
+                {
+                  "step": 7,
+                  "final": false,
+                  "encoded_bytes": 133530,
+                  "tcp_stream_bytes": 133534,
+                  "arrived_seconds": 0.48304591700434685
+                },
+                {
+                  "step": 8,
+                  "final": false,
+                  "encoded_bytes": 136074,
+                  "tcp_stream_bytes": 136078,
+                  "arrived_seconds": 0.536428707651794
+                },
+                {
+                  "step": 9,
+                  "final": false,
+                  "encoded_bytes": 138618,
+                  "tcp_stream_bytes": 138622,
+                  "arrived_seconds": 0.5922432919032872
+                },
+                {
+                  "step": 10,
+                  "final": false,
+                  "encoded_bytes": 141162,
+                  "tcp_stream_bytes": 141166,
+                  "arrived_seconds": 0.6478461669757962
+                },
+                {
+                  "step": 11,
+                  "final": false,
+                  "encoded_bytes": 143706,
+                  "tcp_stream_bytes": 143710,
+                  "arrived_seconds": 0.7068011248484254
+                },
+                {
+                  "step": 12,
+                  "final": false,
+                  "encoded_bytes": 146250,
+                  "tcp_stream_bytes": 146254,
+                  "arrived_seconds": 0.7718596667982638
+                },
+                {
+                  "step": 13,
+                  "final": false,
+                  "encoded_bytes": 148794,
+                  "tcp_stream_bytes": 148798,
+                  "arrived_seconds": 0.8281525420024991
+                },
+                {
+                  "step": 14,
+                  "final": false,
+                  "encoded_bytes": 151338,
+                  "tcp_stream_bytes": 151342,
+                  "arrived_seconds": 0.8902067076414824
+                },
+                {
+                  "step": 15,
+                  "final": false,
+                  "encoded_bytes": 153882,
+                  "tcp_stream_bytes": 153886,
+                  "arrived_seconds": 0.9558019167743623
+                },
+                {
+                  "step": 16,
+                  "final": true,
+                  "encoded_bytes": 583517,
+                  "tcp_stream_bytes": 583521,
+                  "arrived_seconds": 1.179682333022356
+                }
+              ]
+            },
+            {
+              "destination": "party-1",
+              "encoded_bytes": 2734529,
+              "tcp_stream_bytes": 2734597,
+              "seconds": 1.1734679169021547,
+              "steps": [
+                {
+                  "step": 0,
+                  "final": false,
+                  "encoded_bytes": 109902,
+                  "tcp_stream_bytes": 109906,
+                  "arrived_seconds": 0.12073699990287423
+                },
+                {
+                  "step": 1,
+                  "final": false,
+                  "encoded_bytes": 118266,
+                  "tcp_stream_bytes": 118270,
+                  "arrived_seconds": 0.17624570801854134
+                },
+                {
+                  "step": 2,
+                  "final": false,
+                  "encoded_bytes": 120810,
+                  "tcp_stream_bytes": 120814,
+                  "arrived_seconds": 0.22590645775198936
+                },
+                {
+                  "step": 3,
+                  "final": false,
+                  "encoded_bytes": 123354,
+                  "tcp_stream_bytes": 123358,
+                  "arrived_seconds": 0.2736869170330465
+                },
+                {
+                  "step": 4,
+                  "final": false,
+                  "encoded_bytes": 125898,
+                  "tcp_stream_bytes": 125902,
+                  "arrived_seconds": 0.3267860417254269
+                },
+                {
+                  "step": 5,
+                  "final": false,
+                  "encoded_bytes": 128442,
+                  "tcp_stream_bytes": 128446,
+                  "arrived_seconds": 0.3824334996752441
+                },
+                {
+                  "step": 6,
+                  "final": false,
+                  "encoded_bytes": 130986,
+                  "tcp_stream_bytes": 130990,
+                  "arrived_seconds": 0.4205815829336643
+                },
+                {
+                  "step": 7,
+                  "final": false,
+                  "encoded_bytes": 133530,
+                  "tcp_stream_bytes": 133534,
+                  "arrived_seconds": 0.47881508292630315
+                },
+                {
+                  "step": 8,
+                  "final": false,
+                  "encoded_bytes": 136074,
+                  "tcp_stream_bytes": 136078,
+                  "arrived_seconds": 0.5314957080408931
+                },
+                {
+                  "step": 9,
+                  "final": false,
+                  "encoded_bytes": 138618,
+                  "tcp_stream_bytes": 138622,
+                  "arrived_seconds": 0.5871861246414483
+                },
+                {
+                  "step": 10,
+                  "final": false,
+                  "encoded_bytes": 141162,
+                  "tcp_stream_bytes": 141166,
+                  "arrived_seconds": 0.6428983327932656
+                },
+                {
+                  "step": 11,
+                  "final": false,
+                  "encoded_bytes": 143706,
+                  "tcp_stream_bytes": 143710,
+                  "arrived_seconds": 0.7018714579753578
+                },
+                {
+                  "step": 12,
+                  "final": false,
+                  "encoded_bytes": 146250,
+                  "tcp_stream_bytes": 146254,
+                  "arrived_seconds": 0.7611888330429792
+                },
+                {
+                  "step": 13,
+                  "final": false,
+                  "encoded_bytes": 148794,
+                  "tcp_stream_bytes": 148798,
+                  "arrived_seconds": 0.8199770827777684
+                },
+                {
+                  "step": 14,
+                  "final": false,
+                  "encoded_bytes": 151338,
+                  "tcp_stream_bytes": 151342,
+                  "arrived_seconds": 0.877686457708478
+                },
+                {
+                  "step": 15,
+                  "final": false,
+                  "encoded_bytes": 153882,
+                  "tcp_stream_bytes": 153886,
+                  "arrived_seconds": 0.9424405419267714
+                },
+                {
+                  "step": 16,
+                  "final": true,
+                  "encoded_bytes": 583517,
+                  "tcp_stream_bytes": 583521,
+                  "arrived_seconds": 1.1734679169021547
+                }
+              ]
+            }
+          ],
+          "wan": {
+            "schema": "pllm.native_wan.v1",
+            "backend": "native-shared-tcp-pacer",
+            "enforced": true,
+            "conditions": {
+              "schema": "pllm.wan_conditions.v1",
+              "download_mbps": 100.0,
+              "upload_mbps": 40.0,
+              "parties": [],
+              "role_parties": []
+            },
+            "conditions_digest": "a176039fdafccebecdf05b665d08b3b63fc0600df91aa6c155354c2474f74cdb",
+            "role_parties": {
+              "anchor": "anchor",
+              "party-0": "party-0",
+              "party-1": "party-1"
+            },
+            "burst_bytes": 16384,
+            "read_chunk_bytes": 8192,
+            "max_connections": 32,
+            "elapsed_seconds": 1.1455235830508173,
+            "parties": {
+              "anchor": {
+                "upload": {
+                  "bytes_per_second": 5000000.0,
+                  "admitted_bytes": 5469194
+                },
+                "download": {
+                  "bytes_per_second": 12500000.0,
+                  "admitted_bytes": 0
+                }
+              },
+              "party-0": {
+                "upload": {
+                  "bytes_per_second": 5000000.0,
+                  "admitted_bytes": 0
+                },
+                "download": {
+                  "bytes_per_second": 12500000.0,
+                  "admitted_bytes": 2734597
+                }
+              },
+              "party-1": {
+                "upload": {
+                  "bytes_per_second": 5000000.0,
+                  "admitted_bytes": 0
+                },
+                "download": {
+                  "bytes_per_second": 12500000.0,
+                  "admitted_bytes": 2734597
+                }
+              }
+            },
+            "directed_stream_bytes": {
+              "anchor->party-0": 2734597,
+              "anchor->party-1": 2734597
+            },
+            "total_stream_bytes": 5469194,
+            "client_stream_bytes": 0,
+            "scope": "rate-admitted TCP payload; HTTP/WebSocket/TLS framing included; each directed stream counted once",
+            "excluded": [
+              "IP/TCP headers, ACKs and retransmissions",
+              "telemetry",
+              "checkpoint distribution"
+            ],
+            "link_conditions": {
+              "schema": "pllm.link_conditions.v1",
+              "latency_ms": 15.0,
+              "bytes_per_second": null,
+              "loss_fraction": 0.0,
+              "seed": 42
+            },
+            "link_conditions_digest": "50e0408d077ce18043ab43eb6d3000e14a0195b3a200bec426683cab1844d54f",
+            "delay_scope": "per-inter-party-direction propagation after rate admission; no TCP handshake emulation",
+            "delay_buffer_bytes": 8388608,
+            "delay_slots": 1024,
+            "delayed_chunks": 4,
+            "peak_delayed_chunks": 15
+          },
+          "mode": "streamed"
+        },
+        "holder_expansion_seconds": 0.23703220626339316,
+        "holders": [
+          {
+            "holder_expansion_seconds": 0.10976549796760082,
+            "ready_bytes": 2439719,
+            "prepared_point_prefix_bytes": 316992
+          },
+          {
+            "holder_expansion_seconds": 0.12726670829579234,
+            "ready_bytes": 2439719,
+            "prepared_point_prefix_bytes": 316992
+          }
+        ],
+        "material_body_bytes_per_party": 2733271,
+        "key_bytes_per_party": 1417743,
+        "floor_elements": 11757,
+        "ready_entries_per_party": 768,
+        "seconds": 1.196611958090216,
+        "graph_fingerprint": "24b85d831f945dab0a0eb6c0d8777fd66a6d33340dca661adb1302d7e8050d55",
+        "selector_key_bytes_per_party": 480256,
+        "decoder_key_bytes_per_party": 937487
+      },
+      "cycles": [
+        {
+          "cycle": 1,
+          "executed_session_id": "0fb4d59ed183417e82df3de2eb2181a6",
+          "execution": {
+            "native_threads": 4,
+            "handshake_seconds": 0.017196500208228827,
+            "handshake_bytes": 676,
+            "steps": [
+              {
+                "local_preparation_seconds": 0.008676332887262106,
+                "material_per_party": {
+                  "body_bytes": 143351,
+                  "masks": 747,
+                  "fss_keys": 1172,
+                  "key_bytes": 81283,
+                  "core_triples": 1416,
+                  "carry_triples": 0
+                },
+                "inventory_entries": 48,
+                "dependent_duplex_rounds": 60,
+                "selector_key_bytes_per_party": 30016,
+                "decoder_key_bytes_per_party": 51267,
+                "selector_exchanges": 17,
+                "decoder_exchanges": 43,
+                "selector_lookup_key_bytes_per_party": 0,
+                "decoder_lookup_key_bytes_per_party": 32523,
+                "direct_table_bytes_per_party": 1728,
+                "packed_point_key_bytes_per_party": 35024,
+                "online_seconds": 1.331747209187597,
+                "directed_tcp_bytes": [
+                  41244,
+                  41244
+                ],
+                "position": 0,
+                "context": 1,
+                "kv_words": 32,
+                "kv_sha256": "0c252d01114358052f1e716758c208b2df204a74210da171dcd902bd4cd7636c",
+                "token_share_payload_bytes": 296,
+                "projected_rows_by_layer": [
+                  1,
+                  1
+                ],
+                "token": 19,
+                "embedding_sha256": "741bb235ae61e5e799a3e6aa684c55c63559a89c2409b36248db75e69a5fdb09"
+              },
+              {
+                "local_preparation_seconds": 0.009176542051136494,
+                "material_per_party": {
+                  "body_bytes": 144716,
+                  "masks": 706,
+                  "fss_keys": 1220,
+                  "key_bytes": 79016,
+                  "core_triples": 1564,
+                  "carry_triples": 0
+                },
+                "inventory_entries": 48,
+                "dependent_duplex_rounds": 60,
+                "selector_key_bytes_per_party": 30016,
+                "decoder_key_bytes_per_party": 49000,
+                "selector_exchanges": 17,
+                "decoder_exchanges": 43,
+                "selector_lookup_key_bytes_per_party": 0,
+                "decoder_lookup_key_bytes_per_party": 25748,
+                "direct_table_bytes_per_party": 1728,
+                "packed_point_key_bytes_per_party": 38368,
+                "online_seconds": 1.1867039171047509,
+                "directed_tcp_bytes": [
+                  43417,
+                  43417
+                ],
+                "position": 1,
+                "context": 2,
+                "kv_words": 64,
+                "kv_sha256": "edc13e23de89cbe8bd952a356301748c3ef758bf769b2b7e5cdb29c3d26d74b9",
+                "token_share_payload_bytes": 296,
+                "projected_rows_by_layer": [
+                  1,
+                  2
+                ],
+                "token": 32,
+                "embedding_sha256": "0e3d2df2fd5d3b2917babcda85d5b5ff304edf6f9088e51103dd6b90875e034a"
+              },
+              {
+                "local_preparation_seconds": 0.009972583036869764,
+                "material_per_party": {
+                  "body_bytes": 148732,
+                  "masks": 710,
+                  "fss_keys": 1220,
+                  "key_bytes": 80480,
+                  "core_triples": 1670,
+                  "carry_triples": 0
+                },
+                "inventory_entries": 48,
+                "dependent_duplex_rounds": 60,
+                "selector_key_bytes_per_party": 30016,
+                "decoder_key_bytes_per_party": 50464,
+                "selector_exchanges": 17,
+                "decoder_exchanges": 43,
+                "selector_lookup_key_bytes_per_party": 0,
+                "decoder_lookup_key_bytes_per_party": 27212,
+                "direct_table_bytes_per_party": 1728,
+                "packed_point_key_bytes_per_party": 38368,
+                "online_seconds": 1.1490022921934724,
+                "directed_tcp_bytes": [
+                  45197,
+                  45197
+                ],
+                "position": 2,
+                "context": 3,
+                "kv_words": 96,
+                "kv_sha256": "a5061b2c646e0adfeaa3db93e8b44f63971445ad4ec27c025ca7b559067e5430",
+                "token_share_payload_bytes": 296,
+                "projected_rows_by_layer": [
+                  1,
+                  3
+                ],
+                "token": 6,
+                "embedding_sha256": "14d9ffda3674a02e1edf19d4359078c7ce706066e85d597405e3836e8a43be1e"
+              },
+              {
+                "local_preparation_seconds": 0.010173541028052568,
+                "material_per_party": {
+                  "body_bytes": 152748,
+                  "masks": 714,
+                  "fss_keys": 1220,
+                  "key_bytes": 81944,
+                  "core_triples": 1776,
+                  "carry_triples": 0
+                },
+                "inventory_entries": 48,
+                "dependent_duplex_rounds": 60,
+                "selector_key_bytes_per_party": 30016,
+                "decoder_key_bytes_per_party": 51928,
+                "selector_exchanges": 17,
+                "decoder_exchanges": 43,
+                "selector_lookup_key_bytes_per_party": 0,
+                "decoder_lookup_key_bytes_per_party": 28676,
+                "direct_table_bytes_per_party": 1728,
+                "packed_point_key_bytes_per_party": 38368,
+                "online_seconds": 1.2212035418488085,
+                "directed_tcp_bytes": [
+                  46933,
+                  46933
+                ],
+                "position": 3,
+                "context": 4,
+                "kv_words": 128,
+                "kv_sha256": "5a13b6ad0aa32ff6aa1cb48c6d2ea497749d20ad3eced63715c7e305e18ff0d4",
+                "token_share_payload_bytes": 296,
+                "projected_rows_by_layer": [
+                  1,
+                  4
+                ],
+                "token": 45,
+                "embedding_sha256": "4dfbc35e8a54ad2d4b2de14663928c70dd92040604c46650101d726284a2e6fd"
+              },
+              {
+                "local_preparation_seconds": 0.028961292002350092,
+                "material_per_party": {
+                  "body_bytes": 156714,
+                  "masks": 718,
+                  "fss_keys": 1220,
+                  "key_bytes": 83358,
+                  "core_triples": 1882,
+                  "carry_triples": 0
+                },
+                "inventory_entries": 48,
+                "dependent_duplex_rounds": 60,
+                "selector_key_bytes_per_party": 30016,
+                "decoder_key_bytes_per_party": 53342,
+                "selector_exchanges": 17,
+                "decoder_exchanges": 43,
+                "selector_lookup_key_bytes_per_party": 0,
+                "decoder_lookup_key_bytes_per_party": 30090,
+                "direct_table_bytes_per_party": 1728,
+                "packed_point_key_bytes_per_party": 38368,
+                "online_seconds": 1.211093541700393,
+                "directed_tcp_bytes": [
+                  48705,
+                  48705
+                ],
+                "position": 4,
+                "context": 5,
+                "kv_words": 160,
+                "kv_sha256": "2311f954a0a6430189dc597651d178ee65120cbd7d28588c74b8e4591e2bac6b",
+                "token_share_payload_bytes": 296,
+                "projected_rows_by_layer": [
+                  1,
+                  5
+                ],
+                "token": 110,
+                "embedding_sha256": "3cf695dce257955bd9db7f1a4f20b5c3c8984bf86d7a4fa553e8febb8d760eb1"
+              },
+              {
+                "local_preparation_seconds": 0.009900708682835102,
+                "material_per_party": {
+                  "body_bytes": 160730,
+                  "masks": 722,
+                  "fss_keys": 1220,
+                  "key_bytes": 84822,
+                  "core_triples": 1988,
+                  "carry_triples": 0
+                },
+                "inventory_entries": 48,
+                "dependent_duplex_rounds": 60,
+                "selector_key_bytes_per_party": 30016,
+                "decoder_key_bytes_per_party": 54806,
+                "selector_exchanges": 17,
+                "decoder_exchanges": 43,
+                "selector_lookup_key_bytes_per_party": 0,
+                "decoder_lookup_key_bytes_per_party": 31554,
+                "direct_table_bytes_per_party": 1728,
+                "packed_point_key_bytes_per_party": 38368,
+                "online_seconds": 1.1279647499322891,
+                "directed_tcp_bytes": [
+                  50449,
+                  50449
+                ],
+                "position": 5,
+                "context": 6,
+                "kv_words": 192,
+                "kv_sha256": "c3d56908626fe5eda4865f7f3ad7faed663228c6872e69f53562e20f848a2bb5",
+                "token_share_payload_bytes": 296,
+                "projected_rows_by_layer": [
+                  1,
+                  6
+                ],
+                "token": 158,
+                "embedding_sha256": "857558e0abdeecf4c07964b72b603154e1526d0aad5a35487dacb8e4b71f7bc5"
+              },
+              {
+                "local_preparation_seconds": 0.025395791977643967,
+                "material_per_party": {
+                  "body_bytes": 164696,
+                  "masks": 726,
+                  "fss_keys": 1220,
+                  "key_bytes": 86236,
+                  "core_triples": 2094,
+                  "carry_triples": 0
+                },
+                "inventory_entries": 48,
+                "dependent_duplex_rounds": 60,
+                "selector_key_bytes_per_party": 30016,
+                "decoder_key_bytes_per_party": 56220,
+                "selector_exchanges": 17,
+                "decoder_exchanges": 43,
+                "selector_lookup_key_bytes_per_party": 0,
+                "decoder_lookup_key_bytes_per_party": 32968,
+                "direct_table_bytes_per_party": 1728,
+                "packed_point_key_bytes_per_party": 38368,
+                "online_seconds": 1.1723890416324139,
+                "directed_tcp_bytes": [
+                  52177,
+                  52177
+                ],
+                "position": 6,
+                "context": 7,
+                "kv_words": 224,
+                "kv_sha256": "6f1651fdb8d3091175c38ecffb9345e0ce4147547a9a0d2cf86e650368416492",
+                "token_share_payload_bytes": 296,
+                "projected_rows_by_layer": [
+                  1,
+                  7
+                ],
+                "token": 201,
+                "embedding_sha256": "2206c98e6d5e4dad8791b34ac46c41ca14b5c0e265498073b76e3a6d6a05ffb2"
+              },
+              {
+                "local_preparation_seconds": 0.012845458928495646,
+                "material_per_party": {
+                  "body_bytes": 168712,
+                  "masks": 730,
+                  "fss_keys": 1220,
+                  "key_bytes": 87700,
+                  "core_triples": 2200,
+                  "carry_triples": 0
+                },
+                "inventory_entries": 48,
+                "dependent_duplex_rounds": 60,
+                "selector_key_bytes_per_party": 30016,
+                "decoder_key_bytes_per_party": 57684,
+                "selector_exchanges": 17,
+                "decoder_exchanges": 43,
+                "selector_lookup_key_bytes_per_party": 0,
+                "decoder_lookup_key_bytes_per_party": 34432,
+                "direct_table_bytes_per_party": 1728,
+                "packed_point_key_bytes_per_party": 38368,
+                "online_seconds": 1.1710768747143447,
+                "directed_tcp_bytes": [
+                  53905,
+                  53905
+                ],
+                "position": 7,
+                "context": 8,
+                "kv_words": 256,
+                "kv_sha256": "f6e9240e6138d42d4cabf6576017b39e714508efec1aeab328d2ef81fe1fa0eb",
+                "token_share_payload_bytes": 296,
+                "projected_rows_by_layer": [
+                  1,
+                  8
+                ],
+                "token": 222,
+                "embedding_sha256": "ce250dbd2978bd921cad4df3f2d979b292867d0903e7703f7e99471b91b63533"
+              },
+              {
+                "local_preparation_seconds": 0.02381424978375435,
+                "material_per_party": {
+                  "body_bytes": 172678,
+                  "masks": 734,
+                  "fss_keys": 1220,
+                  "key_bytes": 89114,
+                  "core_triples": 2306,
+                  "carry_triples": 0
+                },
+                "inventory_entries": 48,
+                "dependent_duplex_rounds": 60,
+                "selector_key_bytes_per_party": 30016,
+                "decoder_key_bytes_per_party": 59098,
+                "selector_exchanges": 17,
+                "decoder_exchanges": 43,
+                "selector_lookup_key_bytes_per_party": 0,
+                "decoder_lookup_key_bytes_per_party": 35846,
+                "direct_table_bytes_per_party": 1728,
+                "packed_point_key_bytes_per_party": 38368,
+                "online_seconds": 1.202021415811032,
+                "directed_tcp_bytes": [
+                  55633,
+                  55633
+                ],
+                "position": 8,
+                "context": 9,
+                "kv_words": 288,
+                "kv_sha256": "17f076b28424b81c750fbafe2c94caa362a7bc559c1a1616617c58b6fe5c271e",
+                "token_share_payload_bytes": 296,
+                "projected_rows_by_layer": [
+                  1,
+                  9
+                ],
+                "token": 121,
+                "embedding_sha256": "91427b50567eddddfc469fbc506c76523911a32d9fbaf02e61aec080d6f53235"
+              },
+              {
+                "local_preparation_seconds": 0.010360707994550467,
+                "material_per_party": {
+                  "body_bytes": 176644,
+                  "masks": 738,
+                  "fss_keys": 1220,
+                  "key_bytes": 90528,
+                  "core_triples": 2412,
+                  "carry_triples": 0
+                },
+                "inventory_entries": 48,
+                "dependent_duplex_rounds": 60,
+                "selector_key_bytes_per_party": 30016,
+                "decoder_key_bytes_per_party": 60512,
+                "selector_exchanges": 17,
+                "decoder_exchanges": 43,
+                "selector_lookup_key_bytes_per_party": 0,
+                "decoder_lookup_key_bytes_per_party": 37260,
+                "direct_table_bytes_per_party": 1728,
+                "packed_point_key_bytes_per_party": 38368,
+                "online_seconds": 1.1886378340423107,
+                "directed_tcp_bytes": [
+                  57475,
+                  57475
+                ],
+                "position": 9,
+                "context": 10,
+                "kv_words": 320,
+                "kv_sha256": "d6c967f269d8ce2e1bc1f430b4b07bee00e7bd9a586c6169b6f9933e18f1405f",
+                "token_share_payload_bytes": 298,
+                "projected_rows_by_layer": [
+                  1,
+                  10
+                ],
+                "token": 184,
+                "embedding_sha256": "aa40232b7f609372eef543c1825aec604596a9f5189b238bb01a06638ad510dd"
+              },
+              {
+                "local_preparation_seconds": 0.02479479182511568,
+                "material_per_party": {
+                  "body_bytes": 180660,
+                  "masks": 742,
+                  "fss_keys": 1220,
+                  "key_bytes": 91992,
+                  "core_triples": 2518,
+                  "carry_triples": 0
+                },
+                "inventory_entries": 48,
+                "dependent_duplex_rounds": 60,
+                "selector_key_bytes_per_party": 30016,
+                "decoder_key_bytes_per_party": 61976,
+                "selector_exchanges": 17,
+                "decoder_exchanges": 43,
+                "selector_lookup_key_bytes_per_party": 0,
+                "decoder_lookup_key_bytes_per_party": 38724,
+                "direct_table_bytes_per_party": 1728,
+                "packed_point_key_bytes_per_party": 38368,
+                "online_seconds": 1.130925124976784,
+                "directed_tcp_bytes": [
+                  59205,
+                  59205
+                ],
+                "position": 10,
+                "context": 11,
+                "kv_words": 352,
+                "kv_sha256": "286b3e5388d29edc0b3c62254a2bc48beb86104662fef3fb59d15e8e67ba3c2a",
+                "token_share_payload_bytes": 298,
+                "projected_rows_by_layer": [
+                  1,
+                  11
+                ],
+                "token": 107,
+                "embedding_sha256": "b3f2d7aec23887e4661f415f4c6fb3cfae3dd67786b288fd287f9f77e96a2b31"
+              },
+              {
+                "local_preparation_seconds": 0.010079542174935341,
+                "material_per_party": {
+                  "body_bytes": 184626,
+                  "masks": 746,
+                  "fss_keys": 1220,
+                  "key_bytes": 93406,
+                  "core_triples": 2624,
+                  "carry_triples": 0
+                },
+                "inventory_entries": 48,
+                "dependent_duplex_rounds": 60,
+                "selector_key_bytes_per_party": 30016,
+                "decoder_key_bytes_per_party": 63390,
+                "selector_exchanges": 17,
+                "decoder_exchanges": 43,
+                "selector_lookup_key_bytes_per_party": 0,
+                "decoder_lookup_key_bytes_per_party": 40138,
+                "direct_table_bytes_per_party": 1728,
+                "packed_point_key_bytes_per_party": 38368,
+                "online_seconds": 1.2150745000690222,
+                "directed_tcp_bytes": [
+                  60933,
+                  60933
+                ],
+                "position": 11,
+                "context": 12,
+                "kv_words": 384,
+                "kv_sha256": "89c6528f786a94c986dbe32a297718f53bad36785bb6dd938da76c0014c7b260",
+                "token_share_payload_bytes": 298,
+                "projected_rows_by_layer": [
+                  1,
+                  12
+                ],
+                "token": 111,
+                "embedding_sha256": "bf57c555cd7cc3b2c6610c5377ebbab2843ca9e4072fb7b85997aadd9460859c"
+              },
+              {
+                "local_preparation_seconds": 0.010153540875762701,
+                "material_per_party": {
+                  "body_bytes": 188592,
+                  "masks": 750,
+                  "fss_keys": 1220,
+                  "key_bytes": 94820,
+                  "core_triples": 2730,
+                  "carry_triples": 0
+                },
+                "inventory_entries": 48,
+                "dependent_duplex_rounds": 60,
+                "selector_key_bytes_per_party": 30016,
+                "decoder_key_bytes_per_party": 64804,
+                "selector_exchanges": 17,
+                "decoder_exchanges": 43,
+                "selector_lookup_key_bytes_per_party": 0,
+                "decoder_lookup_key_bytes_per_party": 41552,
+                "direct_table_bytes_per_party": 1728,
+                "packed_point_key_bytes_per_party": 38368,
+                "online_seconds": 1.2110083336010575,
+                "directed_tcp_bytes": [
+                  62661,
+                  62661
+                ],
+                "position": 12,
+                "context": 13,
+                "kv_words": 416,
+                "kv_sha256": "29d0090a10a12e8bf5982fd1492bc03a2306229dfdf4400973f82fc28378e727",
+                "token_share_payload_bytes": 298,
+                "projected_rows_by_layer": [
+                  1,
+                  13
+                ],
+                "token": 236,
+                "embedding_sha256": "96deeed2a8b7cf1230c3567d67dfa99d0dd5e055bbfccee52f96954efec63159"
+              },
+              {
+                "local_preparation_seconds": 0.01532916584983468,
+                "material_per_party": {
+                  "body_bytes": 192558,
+                  "masks": 754,
+                  "fss_keys": 1220,
+                  "key_bytes": 96234,
+                  "core_triples": 2836,
+                  "carry_triples": 0
+                },
+                "inventory_entries": 48,
+                "dependent_duplex_rounds": 60,
+                "selector_key_bytes_per_party": 30016,
+                "decoder_key_bytes_per_party": 66218,
+                "selector_exchanges": 17,
+                "decoder_exchanges": 43,
+                "selector_lookup_key_bytes_per_party": 0,
+                "decoder_lookup_key_bytes_per_party": 42966,
+                "direct_table_bytes_per_party": 1728,
+                "packed_point_key_bytes_per_party": 38368,
+                "online_seconds": 1.2162038329988718,
+                "directed_tcp_bytes": [
+                  64389,
+                  64389
+                ],
+                "position": 13,
+                "context": 14,
+                "kv_words": 448,
+                "kv_sha256": "d7e552c324dbfd1e47dd1050cb856a45293b67616a0de1a16c036469173db34e",
+                "token_share_payload_bytes": 298,
+                "projected_rows_by_layer": [
+                  1,
+                  14
+                ],
+                "token": 139,
+                "embedding_sha256": "22d8189a4a5b7270a584b9aa580da0c1350fb96ff15ad220b50b2b3b73ff2bb0"
+              },
+              {
+                "local_preparation_seconds": 0.01138679077848792,
+                "material_per_party": {
+                  "body_bytes": 196574,
+                  "masks": 758,
+                  "fss_keys": 1220,
+                  "key_bytes": 97698,
+                  "core_triples": 2942,
+                  "carry_triples": 0
+                },
+                "inventory_entries": 48,
+                "dependent_duplex_rounds": 60,
+                "selector_key_bytes_per_party": 30016,
+                "decoder_key_bytes_per_party": 67682,
+                "selector_exchanges": 17,
+                "decoder_exchanges": 43,
+                "selector_lookup_key_bytes_per_party": 0,
+                "decoder_lookup_key_bytes_per_party": 44430,
+                "direct_table_bytes_per_party": 1728,
+                "packed_point_key_bytes_per_party": 38368,
+                "online_seconds": 1.207384791225195,
+                "directed_tcp_bytes": [
+                  66117,
+                  66117
+                ],
+                "position": 14,
+                "context": 15,
+                "kv_words": 480,
+                "kv_sha256": "f18cd8bbb1aaa128f362bd90c03add4f9f96516942bbb3a19c38b91ef7032d2d",
+                "token_share_payload_bytes": 298,
+                "projected_rows_by_layer": [
+                  1,
+                  15
+                ],
+                "token": 164,
+                "embedding_sha256": "9c9f221b21a74b190732440de5c2dcd38aaf5683231232bac246532b96f90673"
+              },
+              {
+                "local_preparation_seconds": 0.019340250175446272,
+                "material_per_party": {
+                  "body_bytes": 200540,
+                  "masks": 762,
+                  "fss_keys": 1220,
+                  "key_bytes": 99112,
+                  "core_triples": 3048,
+                  "carry_triples": 0
+                },
+                "inventory_entries": 48,
+                "dependent_duplex_rounds": 60,
+                "selector_key_bytes_per_party": 30016,
+                "decoder_key_bytes_per_party": 69096,
+                "selector_exchanges": 17,
+                "decoder_exchanges": 43,
+                "selector_lookup_key_bytes_per_party": 0,
+                "decoder_lookup_key_bytes_per_party": 45844,
+                "direct_table_bytes_per_party": 1728,
+                "packed_point_key_bytes_per_party": 38368,
+                "online_seconds": 1.2219228749163449,
+                "directed_tcp_bytes": [
+                  67847,
+                  67847
+                ],
+                "position": 15,
+                "context": 16,
+                "kv_words": 512,
+                "kv_sha256": "7f48990446a4f62e1204b31e7efb175320378eed42276378be5e38b83397f5ae",
+                "token_share_payload_bytes": 298,
+                "projected_rows_by_layer": [
+                  1,
+                  16
+                ],
+                "token": 15,
+                "embedding_sha256": "c3542a276e09194369ce479099ac9b632a5522259344c9066bbdd99356b84627"
+              }
+            ],
+            "wan": {
+              "schema": "pllm.native_wan.v1",
+              "backend": "native-shared-tcp-pacer",
+              "enforced": true,
+              "conditions": {
+                "schema": "pllm.wan_conditions.v1",
+                "download_mbps": 100.0,
+                "upload_mbps": 40.0,
+                "parties": [],
+                "role_parties": []
+              },
+              "conditions_digest": "a176039fdafccebecdf05b665d08b3b63fc0600df91aa6c155354c2474f74cdb",
+              "role_parties": {
+                "anchor": "anchor",
+                "worker": "worker"
+              },
+              "burst_bytes": 16384,
+              "read_chunk_bytes": 8192,
+              "max_connections": 32,
+              "elapsed_seconds": 19.227805959060788,
+              "parties": {
+                "anchor": {
+                  "upload": {
+                    "bytes_per_second": 5000000.0,
+                    "admitted_bytes": 876625
+                  },
+                  "download": {
+                    "bytes_per_second": 12500000.0,
+                    "admitted_bytes": 876625
+                  }
+                },
+                "worker": {
+                  "upload": {
+                    "bytes_per_second": 5000000.0,
+                    "admitted_bytes": 876625
+                  },
+                  "download": {
+                    "bytes_per_second": 12500000.0,
+                    "admitted_bytes": 876625
+                  }
+                }
+              },
+              "directed_stream_bytes": {
+                "anchor->worker": 876625,
+                "worker->anchor": 876625
+              },
+              "total_stream_bytes": 1753250,
+              "client_stream_bytes": 0,
+              "scope": "rate-admitted TCP payload; HTTP/WebSocket/TLS framing included; each directed stream counted once",
+              "excluded": [
+                "IP/TCP headers, ACKs and retransmissions",
+                "telemetry",
+                "checkpoint distribution"
+              ],
+              "link_conditions": {
+                "schema": "pllm.link_conditions.v1",
+                "latency_ms": 15.0,
+                "bytes_per_second": null,
+                "loss_fraction": 0.0,
+                "seed": 42
+              },
+              "link_conditions_digest": "50e0408d077ce18043ab43eb6d3000e14a0195b3a200bec426683cab1844d54f",
+              "delay_scope": "per-inter-party-direction propagation after rate admission; no TCP handshake emulation",
+              "delay_buffer_bytes": 8388608,
+              "delay_slots": 1024,
+              "delayed_chunks": 2,
+              "peak_delayed_chunks": 4
+            },
+            "depleted_entries_by_party": [
+              0,
+              0
+            ],
+            "peers_closed": true,
+            "peer_tcp_bytes": 1753250,
+            "dependent_duplex_rounds": 960
+          },
+          "stock_after_response": "empty",
+          "stock_after_refill": "ready",
+          "pre_stocked_response_seconds": 19.228510124608874,
+          "full_cycle_seconds": 20.370911916717887,
+          "replacement": {
+            "session_id": "80a056c1475e4bedaf79c8729291f3c8",
+            "schedule_digest": "7fc6324fb528978c4c1e744f28ad32bdde62ef1d49544326c1cf741862c43dd7",
+            "dealer_issue_and_encode_seconds": 0.4167316658422351,
+            "dealer_delivery": {
+              "seconds": 1.1266933339647949,
+              "first_frame_ready_seconds": 0.012172291055321693,
+              "dealer_role": "anchor",
+              "transfers": [
+                {
+                  "destination": "party-0",
+                  "encoded_bytes": 2734529,
+                  "tcp_stream_bytes": 2734597,
+                  "seconds": 1.1388656250201166,
+                  "steps": [
+                    {
+                      "step": 0,
+                      "final": false,
+                      "encoded_bytes": 109902,
+                      "tcp_stream_bytes": 109906,
+                      "arrived_seconds": 0.0684062079526484
+                    },
+                    {
+                      "step": 1,
+                      "final": false,
+                      "encoded_bytes": 118266,
+                      "tcp_stream_bytes": 118270,
+                      "arrived_seconds": 0.11307370802387595
+                    },
+                    {
+                      "step": 2,
+                      "final": false,
+                      "encoded_bytes": 120810,
+                      "tcp_stream_bytes": 120814,
+                      "arrived_seconds": 0.16229908308014274
+                    },
+                    {
+                      "step": 3,
+                      "final": false,
+                      "encoded_bytes": 123354,
+                      "tcp_stream_bytes": 123358,
+                      "arrived_seconds": 0.21157991606742144
+                    },
+                    {
+                      "step": 4,
+                      "final": false,
+                      "encoded_bytes": 125898,
+                      "tcp_stream_bytes": 125902,
+                      "arrived_seconds": 0.2796051250770688
+                    },
+                    {
+                      "step": 5,
+                      "final": false,
+                      "encoded_bytes": 128442,
+                      "tcp_stream_bytes": 128446,
+                      "arrived_seconds": 0.32879495806992054
+                    },
+                    {
+                      "step": 6,
+                      "final": false,
+                      "encoded_bytes": 130986,
+                      "tcp_stream_bytes": 130990,
+                      "arrived_seconds": 0.3863978749141097
+                    },
+                    {
+                      "step": 7,
+                      "final": false,
+                      "encoded_bytes": 133530,
+                      "tcp_stream_bytes": 133534,
+                      "arrived_seconds": 0.44366199988871813
+                    },
+                    {
+                      "step": 8,
+                      "final": false,
+                      "encoded_bytes": 136074,
+                      "tcp_stream_bytes": 136078,
+                      "arrived_seconds": 0.4968395410105586
+                    },
+                    {
+                      "step": 9,
+                      "final": false,
+                      "encoded_bytes": 138618,
+                      "tcp_stream_bytes": 138622,
+                      "arrived_seconds": 0.5526010002940893
+                    },
+                    {
+                      "step": 10,
+                      "final": false,
+                      "encoded_bytes": 141162,
+                      "tcp_stream_bytes": 141166,
+                      "arrived_seconds": 0.6083037499338388
+                    },
+                    {
+                      "step": 11,
+                      "final": false,
+                      "encoded_bytes": 143706,
+                      "tcp_stream_bytes": 143710,
+                      "arrived_seconds": 0.6673152912408113
+                    },
+                    {
+                      "step": 12,
+                      "final": false,
+                      "encoded_bytes": 146250,
+                      "tcp_stream_bytes": 146254,
+                      "arrived_seconds": 0.7279446250759065
+                    },
+                    {
+                      "step": 13,
+                      "final": false,
+                      "encoded_bytes": 148794,
+                      "tcp_stream_bytes": 148798,
+                      "arrived_seconds": 0.787534249946475
+                    },
+                    {
+                      "step": 14,
+                      "final": false,
+                      "encoded_bytes": 151338,
+                      "tcp_stream_bytes": 151342,
+                      "arrived_seconds": 0.8470488749444485
+                    },
+                    {
+                      "step": 15,
+                      "final": false,
+                      "encoded_bytes": 153882,
+                      "tcp_stream_bytes": 153886,
+                      "arrived_seconds": 0.9094068328849971
+                    },
+                    {
+                      "step": 16,
+                      "final": true,
+                      "encoded_bytes": 583517,
+                      "tcp_stream_bytes": 583521,
+                      "arrived_seconds": 1.1388656250201166
+                    }
+                  ]
+                },
+                {
+                  "destination": "party-1",
+                  "encoded_bytes": 2734529,
+                  "tcp_stream_bytes": 2734597,
+                  "seconds": 1.1361182499676943,
+                  "steps": [
+                    {
+                      "step": 0,
+                      "final": false,
+                      "encoded_bytes": 109902,
+                      "tcp_stream_bytes": 109906,
+                      "arrived_seconds": 0.07525791600346565
+                    },
+                    {
+                      "step": 1,
+                      "final": false,
+                      "encoded_bytes": 118266,
+                      "tcp_stream_bytes": 118270,
+                      "arrived_seconds": 0.12096829107031226
+                    },
+                    {
+                      "step": 2,
+                      "final": false,
+                      "encoded_bytes": 120810,
+                      "tcp_stream_bytes": 120814,
+                      "arrived_seconds": 0.1701528332196176
+                    },
+                    {
+                      "step": 3,
+                      "final": false,
+                      "encoded_bytes": 123354,
+                      "tcp_stream_bytes": 123358,
+                      "arrived_seconds": 0.2353371251374483
+                    },
+                    {
+                      "step": 4,
+                      "final": false,
+                      "encoded_bytes": 125898,
+                      "tcp_stream_bytes": 125902,
+                      "arrived_seconds": 0.2892425828613341
+                    },
+                    {
+                      "step": 5,
+                      "final": false,
+                      "encoded_bytes": 128442,
+                      "tcp_stream_bytes": 128446,
+                      "arrived_seconds": 0.3403280000202358
+                    },
+                    {
+                      "step": 6,
+                      "final": false,
+                      "encoded_bytes": 130986,
+                      "tcp_stream_bytes": 130990,
+                      "arrived_seconds": 0.3810468749143183
+                    },
+                    {
+                      "step": 7,
+                      "final": false,
+                      "encoded_bytes": 133530,
+                      "tcp_stream_bytes": 133534,
+                      "arrived_seconds": 0.4393060002475977
+                    },
+                    {
+                      "step": 8,
+                      "final": false,
+                      "encoded_bytes": 136074,
+                      "tcp_stream_bytes": 136078,
+                      "arrived_seconds": 0.4919715831056237
+                    },
+                    {
+                      "step": 9,
+                      "final": false,
+                      "encoded_bytes": 138618,
+                      "tcp_stream_bytes": 138622,
+                      "arrived_seconds": 0.5477202502079308
+                    },
+                    {
+                      "step": 10,
+                      "final": false,
+                      "encoded_bytes": 141162,
+                      "tcp_stream_bytes": 141166,
+                      "arrived_seconds": 0.6034051249735057
+                    },
+                    {
+                      "step": 11,
+                      "final": false,
+                      "encoded_bytes": 143706,
+                      "tcp_stream_bytes": 143710,
+                      "arrived_seconds": 0.6623916658572853
+                    },
+                    {
+                      "step": 12,
+                      "final": false,
+                      "encoded_bytes": 146250,
+                      "tcp_stream_bytes": 146254,
+                      "arrived_seconds": 0.7197288330644369
+                    },
+                    {
+                      "step": 13,
+                      "final": false,
+                      "encoded_bytes": 148794,
+                      "tcp_stream_bytes": 148798,
+                      "arrived_seconds": 0.7833361248485744
+                    },
+                    {
+                      "step": 14,
+                      "final": false,
+                      "encoded_bytes": 151338,
+                      "tcp_stream_bytes": 151342,
+                      "arrived_seconds": 0.8427949161268771
+                    },
+                    {
+                      "step": 15,
+                      "final": false,
+                      "encoded_bytes": 153882,
+                      "tcp_stream_bytes": 153886,
+                      "arrived_seconds": 0.9052449581213295
+                    },
+                    {
+                      "step": 16,
+                      "final": true,
+                      "encoded_bytes": 583517,
+                      "tcp_stream_bytes": 583521,
+                      "arrived_seconds": 1.1361182499676943
+                    }
+                  ]
+                }
+              ],
+              "wan": {
+                "schema": "pllm.native_wan.v1",
+                "backend": "native-shared-tcp-pacer",
+                "enforced": true,
+                "conditions": {
+                  "schema": "pllm.wan_conditions.v1",
+                  "download_mbps": 100.0,
+                  "upload_mbps": 40.0,
+                  "parties": [],
+                  "role_parties": []
+                },
+                "conditions_digest": "a176039fdafccebecdf05b665d08b3b63fc0600df91aa6c155354c2474f74cdb",
+                "role_parties": {
+                  "anchor": "anchor",
+                  "party-0": "party-0",
+                  "party-1": "party-1"
+                },
+                "burst_bytes": 16384,
+                "read_chunk_bytes": 8192,
+                "max_connections": 32,
+                "elapsed_seconds": 1.1414546249434352,
+                "parties": {
+                  "anchor": {
+                    "upload": {
+                      "bytes_per_second": 5000000.0,
+                      "admitted_bytes": 5469194
+                    },
+                    "download": {
+                      "bytes_per_second": 12500000.0,
+                      "admitted_bytes": 0
+                    }
+                  },
+                  "party-0": {
+                    "upload": {
+                      "bytes_per_second": 5000000.0,
+                      "admitted_bytes": 0
+                    },
+                    "download": {
+                      "bytes_per_second": 12500000.0,
+                      "admitted_bytes": 2734597
+                    }
+                  },
+                  "party-1": {
+                    "upload": {
+                      "bytes_per_second": 5000000.0,
+                      "admitted_bytes": 0
+                    },
+                    "download": {
+                      "bytes_per_second": 12500000.0,
+                      "admitted_bytes": 2734597
+                    }
+                  }
+                },
+                "directed_stream_bytes": {
+                  "anchor->party-0": 2734597,
+                  "anchor->party-1": 2734597
+                },
+                "total_stream_bytes": 5469194,
+                "client_stream_bytes": 0,
+                "scope": "rate-admitted TCP payload; HTTP/WebSocket/TLS framing included; each directed stream counted once",
+                "excluded": [
+                  "IP/TCP headers, ACKs and retransmissions",
+                  "telemetry",
+                  "checkpoint distribution"
+                ],
+                "link_conditions": {
+                  "schema": "pllm.link_conditions.v1",
+                  "latency_ms": 15.0,
+                  "bytes_per_second": null,
+                  "loss_fraction": 0.0,
+                  "seed": 42
+                },
+                "link_conditions_digest": "50e0408d077ce18043ab43eb6d3000e14a0195b3a200bec426683cab1844d54f",
+                "delay_scope": "per-inter-party-direction propagation after rate admission; no TCP handshake emulation",
+                "delay_buffer_bytes": 8388608,
+                "delay_slots": 1024,
+                "delayed_chunks": 4,
+                "peak_delayed_chunks": 15
+              },
+              "mode": "streamed"
+            },
+            "holder_expansion_seconds": 0.20983446622267365,
+            "holders": [
+              {
+                "holder_expansion_seconds": 0.11610279325395823,
+                "ready_bytes": 2439719,
+                "prepared_point_prefix_bytes": 316992
+              },
+              {
+                "holder_expansion_seconds": 0.09373167296871543,
+                "ready_bytes": 2439719,
+                "prepared_point_prefix_bytes": 316992
+              }
+            ],
+            "material_body_bytes_per_party": 2733271,
+            "key_bytes_per_party": 1417743,
+            "floor_elements": 11757,
+            "ready_entries_per_party": 768,
+            "seconds": 1.142379500437528,
+            "graph_fingerprint": "24b85d831f945dab0a0eb6c0d8777fd66a6d33340dca661adb1302d7e8050d55",
+            "selector_key_bytes_per_party": 480256,
+            "decoder_key_bytes_per_party": 937487
+          }
+        },
+        {
+          "cycle": 2,
+          "executed_session_id": "80a056c1475e4bedaf79c8729291f3c8",
+          "execution": {
+            "native_threads": 4,
+            "handshake_seconds": 0.01746533391997218,
+            "handshake_bytes": 676,
+            "steps": [
+              {
+                "local_preparation_seconds": 0.008406125009059906,
+                "material_per_party": {
+                  "body_bytes": 143351,
+                  "masks": 747,
+                  "fss_keys": 1172,
+                  "key_bytes": 81283,
+                  "core_triples": 1416,
+                  "carry_triples": 0
+                },
+                "inventory_entries": 48,
+                "dependent_duplex_rounds": 60,
+                "selector_key_bytes_per_party": 30016,
+                "decoder_key_bytes_per_party": 51267,
+                "selector_exchanges": 17,
+                "decoder_exchanges": 43,
+                "selector_lookup_key_bytes_per_party": 0,
+                "decoder_lookup_key_bytes_per_party": 32523,
+                "direct_table_bytes_per_party": 1728,
+                "packed_point_key_bytes_per_party": 35024,
+                "online_seconds": 1.2919983752071857,
+                "directed_tcp_bytes": [
+                  41244,
+                  41244
+                ],
+                "position": 0,
+                "context": 1,
+                "kv_words": 32,
+                "kv_sha256": "0c252d01114358052f1e716758c208b2df204a74210da171dcd902bd4cd7636c",
+                "token_share_payload_bytes": 296,
+                "projected_rows_by_layer": [
+                  1,
+                  1
+                ],
+                "token": 19,
+                "embedding_sha256": "741bb235ae61e5e799a3e6aa684c55c63559a89c2409b36248db75e69a5fdb09"
+              },
+              {
+                "local_preparation_seconds": 0.00969783402979374,
+                "material_per_party": {
+                  "body_bytes": 144716,
+                  "masks": 706,
+                  "fss_keys": 1220,
+                  "key_bytes": 79016,
+                  "core_triples": 1564,
+                  "carry_triples": 0
+                },
+                "inventory_entries": 48,
+                "dependent_duplex_rounds": 60,
+                "selector_key_bytes_per_party": 30016,
+                "decoder_key_bytes_per_party": 49000,
+                "selector_exchanges": 17,
+                "decoder_exchanges": 43,
+                "selector_lookup_key_bytes_per_party": 0,
+                "decoder_lookup_key_bytes_per_party": 25748,
+                "direct_table_bytes_per_party": 1728,
+                "packed_point_key_bytes_per_party": 38368,
+                "online_seconds": 1.193354125134647,
+                "directed_tcp_bytes": [
+                  43417,
+                  43417
+                ],
+                "position": 1,
+                "context": 2,
+                "kv_words": 64,
+                "kv_sha256": "edc13e23de89cbe8bd952a356301748c3ef758bf769b2b7e5cdb29c3d26d74b9",
+                "token_share_payload_bytes": 296,
+                "projected_rows_by_layer": [
+                  1,
+                  2
+                ],
+                "token": 32,
+                "embedding_sha256": "0e3d2df2fd5d3b2917babcda85d5b5ff304edf6f9088e51103dd6b90875e034a"
+              },
+              {
+                "local_preparation_seconds": 0.010090666823089123,
+                "material_per_party": {
+                  "body_bytes": 148732,
+                  "masks": 710,
+                  "fss_keys": 1220,
+                  "key_bytes": 80480,
+                  "core_triples": 1670,
+                  "carry_triples": 0
+                },
+                "inventory_entries": 48,
+                "dependent_duplex_rounds": 60,
+                "selector_key_bytes_per_party": 30016,
+                "decoder_key_bytes_per_party": 50464,
+                "selector_exchanges": 17,
+                "decoder_exchanges": 43,
+                "selector_lookup_key_bytes_per_party": 0,
+                "decoder_lookup_key_bytes_per_party": 27212,
+                "direct_table_bytes_per_party": 1728,
+                "packed_point_key_bytes_per_party": 38368,
+                "online_seconds": 1.213777415920049,
+                "directed_tcp_bytes": [
+                  45197,
+                  45197
+                ],
+                "position": 2,
+                "context": 3,
+                "kv_words": 96,
+                "kv_sha256": "a5061b2c646e0adfeaa3db93e8b44f63971445ad4ec27c025ca7b559067e5430",
+                "token_share_payload_bytes": 296,
+                "projected_rows_by_layer": [
+                  1,
+                  3
+                ],
+                "token": 6,
+                "embedding_sha256": "14d9ffda3674a02e1edf19d4359078c7ce706066e85d597405e3836e8a43be1e"
+              },
+              {
+                "local_preparation_seconds": 0.011126709170639515,
+                "material_per_party": {
+                  "body_bytes": 152748,
+                  "masks": 714,
+                  "fss_keys": 1220,
+                  "key_bytes": 81944,
+                  "core_triples": 1776,
+                  "carry_triples": 0
+                },
+                "inventory_entries": 48,
+                "dependent_duplex_rounds": 60,
+                "selector_key_bytes_per_party": 30016,
+                "decoder_key_bytes_per_party": 51928,
+                "selector_exchanges": 17,
+                "decoder_exchanges": 43,
+                "selector_lookup_key_bytes_per_party": 0,
+                "decoder_lookup_key_bytes_per_party": 28676,
+                "direct_table_bytes_per_party": 1728,
+                "packed_point_key_bytes_per_party": 38368,
+                "online_seconds": 1.2056730422191322,
+                "directed_tcp_bytes": [
+                  46933,
+                  46933
+                ],
+                "position": 3,
+                "context": 4,
+                "kv_words": 128,
+                "kv_sha256": "5a13b6ad0aa32ff6aa1cb48c6d2ea497749d20ad3eced63715c7e305e18ff0d4",
+                "token_share_payload_bytes": 296,
+                "projected_rows_by_layer": [
+                  1,
+                  4
+                ],
+                "token": 45,
+                "embedding_sha256": "4dfbc35e8a54ad2d4b2de14663928c70dd92040604c46650101d726284a2e6fd"
+              },
+              {
+                "local_preparation_seconds": 0.021164834033697844,
+                "material_per_party": {
+                  "body_bytes": 156714,
+                  "masks": 718,
+                  "fss_keys": 1220,
+                  "key_bytes": 83358,
+                  "core_triples": 1882,
+                  "carry_triples": 0
+                },
+                "inventory_entries": 48,
+                "dependent_duplex_rounds": 60,
+                "selector_key_bytes_per_party": 30016,
+                "decoder_key_bytes_per_party": 53342,
+                "selector_exchanges": 17,
+                "decoder_exchanges": 43,
+                "selector_lookup_key_bytes_per_party": 0,
+                "decoder_lookup_key_bytes_per_party": 30090,
+                "direct_table_bytes_per_party": 1728,
+                "packed_point_key_bytes_per_party": 38368,
+                "online_seconds": 1.1953451251611114,
+                "directed_tcp_bytes": [
+                  48705,
+                  48705
+                ],
+                "position": 4,
+                "context": 5,
+                "kv_words": 160,
+                "kv_sha256": "2311f954a0a6430189dc597651d178ee65120cbd7d28588c74b8e4591e2bac6b",
+                "token_share_payload_bytes": 296,
+                "projected_rows_by_layer": [
+                  1,
+                  5
+                ],
+                "token": 110,
+                "embedding_sha256": "3cf695dce257955bd9db7f1a4f20b5c3c8984bf86d7a4fa553e8febb8d760eb1"
+              },
+              {
+                "local_preparation_seconds": 0.010275417007505894,
+                "material_per_party": {
+                  "body_bytes": 160730,
+                  "masks": 722,
+                  "fss_keys": 1220,
+                  "key_bytes": 84822,
+                  "core_triples": 1988,
+                  "carry_triples": 0
+                },
+                "inventory_entries": 48,
+                "dependent_duplex_rounds": 60,
+                "selector_key_bytes_per_party": 30016,
+                "decoder_key_bytes_per_party": 54806,
+                "selector_exchanges": 17,
+                "decoder_exchanges": 43,
+                "selector_lookup_key_bytes_per_party": 0,
+                "decoder_lookup_key_bytes_per_party": 31554,
+                "direct_table_bytes_per_party": 1728,
+                "packed_point_key_bytes_per_party": 38368,
+                "online_seconds": 1.200003458186984,
+                "directed_tcp_bytes": [
+                  50449,
+                  50449
+                ],
+                "position": 5,
+                "context": 6,
+                "kv_words": 192,
+                "kv_sha256": "c3d56908626fe5eda4865f7f3ad7faed663228c6872e69f53562e20f848a2bb5",
+                "token_share_payload_bytes": 296,
+                "projected_rows_by_layer": [
+                  1,
+                  6
+                ],
+                "token": 158,
+                "embedding_sha256": "857558e0abdeecf4c07964b72b603154e1526d0aad5a35487dacb8e4b71f7bc5"
+              },
+              {
+                "local_preparation_seconds": 0.025306000374257565,
+                "material_per_party": {
+                  "body_bytes": 164696,
+                  "masks": 726,
+                  "fss_keys": 1220,
+                  "key_bytes": 86236,
+                  "core_triples": 2094,
+                  "carry_triples": 0
+                },
+                "inventory_entries": 48,
+                "dependent_duplex_rounds": 60,
+                "selector_key_bytes_per_party": 30016,
+                "decoder_key_bytes_per_party": 56220,
+                "selector_exchanges": 17,
+                "decoder_exchanges": 43,
+                "selector_lookup_key_bytes_per_party": 0,
+                "decoder_lookup_key_bytes_per_party": 32968,
+                "direct_table_bytes_per_party": 1728,
+                "packed_point_key_bytes_per_party": 38368,
+                "online_seconds": 1.206956542097032,
+                "directed_tcp_bytes": [
+                  52177,
+                  52177
+                ],
+                "position": 6,
+                "context": 7,
+                "kv_words": 224,
+                "kv_sha256": "6f1651fdb8d3091175c38ecffb9345e0ce4147547a9a0d2cf86e650368416492",
+                "token_share_payload_bytes": 296,
+                "projected_rows_by_layer": [
+                  1,
+                  7
+                ],
+                "token": 201,
+                "embedding_sha256": "2206c98e6d5e4dad8791b34ac46c41ca14b5c0e265498073b76e3a6d6a05ffb2"
+              },
+              {
+                "local_preparation_seconds": 0.009850790724158287,
+                "material_per_party": {
+                  "body_bytes": 168712,
+                  "masks": 730,
+                  "fss_keys": 1220,
+                  "key_bytes": 87700,
+                  "core_triples": 2200,
+                  "carry_triples": 0
+                },
+                "inventory_entries": 48,
+                "dependent_duplex_rounds": 60,
+                "selector_key_bytes_per_party": 30016,
+                "decoder_key_bytes_per_party": 57684,
+                "selector_exchanges": 17,
+                "decoder_exchanges": 43,
+                "selector_lookup_key_bytes_per_party": 0,
+                "decoder_lookup_key_bytes_per_party": 34432,
+                "direct_table_bytes_per_party": 1728,
+                "packed_point_key_bytes_per_party": 38368,
+                "online_seconds": 1.1996872080489993,
+                "directed_tcp_bytes": [
+                  53905,
+                  53905
+                ],
+                "position": 7,
+                "context": 8,
+                "kv_words": 256,
+                "kv_sha256": "f6e9240e6138d42d4cabf6576017b39e714508efec1aeab328d2ef81fe1fa0eb",
+                "token_share_payload_bytes": 296,
+                "projected_rows_by_layer": [
+                  1,
+                  8
+                ],
+                "token": 222,
+                "embedding_sha256": "ce250dbd2978bd921cad4df3f2d979b292867d0903e7703f7e99471b91b63533"
+              },
+              {
+                "local_preparation_seconds": 0.02309533255174756,
+                "material_per_party": {
+                  "body_bytes": 172678,
+                  "masks": 734,
+                  "fss_keys": 1220,
+                  "key_bytes": 89114,
+                  "core_triples": 2306,
+                  "carry_triples": 0
+                },
+                "inventory_entries": 48,
+                "dependent_duplex_rounds": 60,
+                "selector_key_bytes_per_party": 30016,
+                "decoder_key_bytes_per_party": 59098,
+                "selector_exchanges": 17,
+                "decoder_exchanges": 43,
+                "selector_lookup_key_bytes_per_party": 0,
+                "decoder_lookup_key_bytes_per_party": 35846,
+                "direct_table_bytes_per_party": 1728,
+                "packed_point_key_bytes_per_party": 38368,
+                "online_seconds": 1.2070943331345916,
+                "directed_tcp_bytes": [
+                  55633,
+                  55633
+                ],
+                "position": 8,
+                "context": 9,
+                "kv_words": 288,
+                "kv_sha256": "17f076b28424b81c750fbafe2c94caa362a7bc559c1a1616617c58b6fe5c271e",
+                "token_share_payload_bytes": 296,
+                "projected_rows_by_layer": [
+                  1,
+                  9
+                ],
+                "token": 121,
+                "embedding_sha256": "91427b50567eddddfc469fbc506c76523911a32d9fbaf02e61aec080d6f53235"
+              },
+              {
+                "local_preparation_seconds": 0.009871541988104582,
+                "material_per_party": {
+                  "body_bytes": 176644,
+                  "masks": 738,
+                  "fss_keys": 1220,
+                  "key_bytes": 90528,
+                  "core_triples": 2412,
+                  "carry_triples": 0
+                },
+                "inventory_entries": 48,
+                "dependent_duplex_rounds": 60,
+                "selector_key_bytes_per_party": 30016,
+                "decoder_key_bytes_per_party": 60512,
+                "selector_exchanges": 17,
+                "decoder_exchanges": 43,
+                "selector_lookup_key_bytes_per_party": 0,
+                "decoder_lookup_key_bytes_per_party": 37260,
+                "direct_table_bytes_per_party": 1728,
+                "packed_point_key_bytes_per_party": 38368,
+                "online_seconds": 1.1696595838293433,
+                "directed_tcp_bytes": [
+                  57475,
+                  57475
+                ],
+                "position": 9,
+                "context": 10,
+                "kv_words": 320,
+                "kv_sha256": "d6c967f269d8ce2e1bc1f430b4b07bee00e7bd9a586c6169b6f9933e18f1405f",
+                "token_share_payload_bytes": 298,
+                "projected_rows_by_layer": [
+                  1,
+                  10
+                ],
+                "token": 184,
+                "embedding_sha256": "aa40232b7f609372eef543c1825aec604596a9f5189b238bb01a06638ad510dd"
+              },
+              {
+                "local_preparation_seconds": 0.04063849989324808,
+                "material_per_party": {
+                  "body_bytes": 180660,
+                  "masks": 742,
+                  "fss_keys": 1220,
+                  "key_bytes": 91992,
+                  "core_triples": 2518,
+                  "carry_triples": 0
+                },
+                "inventory_entries": 48,
+                "dependent_duplex_rounds": 60,
+                "selector_key_bytes_per_party": 30016,
+                "decoder_key_bytes_per_party": 61976,
+                "selector_exchanges": 17,
+                "decoder_exchanges": 43,
+                "selector_lookup_key_bytes_per_party": 0,
+                "decoder_lookup_key_bytes_per_party": 38724,
+                "direct_table_bytes_per_party": 1728,
+                "packed_point_key_bytes_per_party": 38368,
+                "online_seconds": 1.0888852081261575,
+                "directed_tcp_bytes": [
+                  59205,
+                  59205
+                ],
+                "position": 10,
+                "context": 11,
+                "kv_words": 352,
+                "kv_sha256": "286b3e5388d29edc0b3c62254a2bc48beb86104662fef3fb59d15e8e67ba3c2a",
+                "token_share_payload_bytes": 298,
+                "projected_rows_by_layer": [
+                  1,
+                  11
+                ],
+                "token": 107,
+                "embedding_sha256": "b3f2d7aec23887e4661f415f4c6fb3cfae3dd67786b288fd287f9f77e96a2b31"
+              },
+              {
+                "local_preparation_seconds": 0.010284624993801117,
+                "material_per_party": {
+                  "body_bytes": 184626,
+                  "masks": 746,
+                  "fss_keys": 1220,
+                  "key_bytes": 93406,
+                  "core_triples": 2624,
+                  "carry_triples": 0
+                },
+                "inventory_entries": 48,
+                "dependent_duplex_rounds": 60,
+                "selector_key_bytes_per_party": 30016,
+                "decoder_key_bytes_per_party": 63390,
+                "selector_exchanges": 17,
+                "decoder_exchanges": 43,
+                "selector_lookup_key_bytes_per_party": 0,
+                "decoder_lookup_key_bytes_per_party": 40138,
+                "direct_table_bytes_per_party": 1728,
+                "packed_point_key_bytes_per_party": 38368,
+                "online_seconds": 1.0891500837169588,
+                "directed_tcp_bytes": [
+                  60933,
+                  60933
+                ],
+                "position": 11,
+                "context": 12,
+                "kv_words": 384,
+                "kv_sha256": "89c6528f786a94c986dbe32a297718f53bad36785bb6dd938da76c0014c7b260",
+                "token_share_payload_bytes": 298,
+                "projected_rows_by_layer": [
+                  1,
+                  12
+                ],
+                "token": 111,
+                "embedding_sha256": "bf57c555cd7cc3b2c6610c5377ebbab2843ca9e4072fb7b85997aadd9460859c"
+              },
+              {
+                "local_preparation_seconds": 0.010060582775622606,
+                "material_per_party": {
+                  "body_bytes": 188592,
+                  "masks": 750,
+                  "fss_keys": 1220,
+                  "key_bytes": 94820,
+                  "core_triples": 2730,
+                  "carry_triples": 0
+                },
+                "inventory_entries": 48,
+                "dependent_duplex_rounds": 60,
+                "selector_key_bytes_per_party": 30016,
+                "decoder_key_bytes_per_party": 64804,
+                "selector_exchanges": 17,
+                "decoder_exchanges": 43,
+                "selector_lookup_key_bytes_per_party": 0,
+                "decoder_lookup_key_bytes_per_party": 41552,
+                "direct_table_bytes_per_party": 1728,
+                "packed_point_key_bytes_per_party": 38368,
+                "online_seconds": 1.0939457090571523,
+                "directed_tcp_bytes": [
+                  62661,
+                  62661
+                ],
+                "position": 12,
+                "context": 13,
+                "kv_words": 416,
+                "kv_sha256": "29d0090a10a12e8bf5982fd1492bc03a2306229dfdf4400973f82fc28378e727",
+                "token_share_payload_bytes": 298,
+                "projected_rows_by_layer": [
+                  1,
+                  13
+                ],
+                "token": 236,
+                "embedding_sha256": "96deeed2a8b7cf1230c3567d67dfa99d0dd5e055bbfccee52f96954efec63159"
+              },
+              {
+                "local_preparation_seconds": 0.016625083051621914,
+                "material_per_party": {
+                  "body_bytes": 192558,
+                  "masks": 754,
+                  "fss_keys": 1220,
+                  "key_bytes": 96234,
+                  "core_triples": 2836,
+                  "carry_triples": 0
+                },
+                "inventory_entries": 48,
+                "dependent_duplex_rounds": 60,
+                "selector_key_bytes_per_party": 30016,
+                "decoder_key_bytes_per_party": 66218,
+                "selector_exchanges": 17,
+                "decoder_exchanges": 43,
+                "selector_lookup_key_bytes_per_party": 0,
+                "decoder_lookup_key_bytes_per_party": 42966,
+                "direct_table_bytes_per_party": 1728,
+                "packed_point_key_bytes_per_party": 38368,
+                "online_seconds": 1.1155815003439784,
+                "directed_tcp_bytes": [
+                  64389,
+                  64389
+                ],
+                "position": 13,
+                "context": 14,
+                "kv_words": 448,
+                "kv_sha256": "d7e552c324dbfd1e47dd1050cb856a45293b67616a0de1a16c036469173db34e",
+                "token_share_payload_bytes": 298,
+                "projected_rows_by_layer": [
+                  1,
+                  14
+                ],
+                "token": 139,
+                "embedding_sha256": "22d8189a4a5b7270a584b9aa580da0c1350fb96ff15ad220b50b2b3b73ff2bb0"
+              },
+              {
+                "local_preparation_seconds": 0.010018292348831892,
+                "material_per_party": {
+                  "body_bytes": 196574,
+                  "masks": 758,
+                  "fss_keys": 1220,
+                  "key_bytes": 97698,
+                  "core_triples": 2942,
+                  "carry_triples": 0
+                },
+                "inventory_entries": 48,
+                "dependent_duplex_rounds": 60,
+                "selector_key_bytes_per_party": 30016,
+                "decoder_key_bytes_per_party": 67682,
+                "selector_exchanges": 17,
+                "decoder_exchanges": 43,
+                "selector_lookup_key_bytes_per_party": 0,
+                "decoder_lookup_key_bytes_per_party": 44430,
+                "direct_table_bytes_per_party": 1728,
+                "packed_point_key_bytes_per_party": 38368,
+                "online_seconds": 1.0892083747312427,
+                "directed_tcp_bytes": [
+                  66117,
+                  66117
+                ],
+                "position": 14,
+                "context": 15,
+                "kv_words": 480,
+                "kv_sha256": "f18cd8bbb1aaa128f362bd90c03add4f9f96516942bbb3a19c38b91ef7032d2d",
+                "token_share_payload_bytes": 298,
+                "projected_rows_by_layer": [
+                  1,
+                  15
+                ],
+                "token": 164,
+                "embedding_sha256": "9c9f221b21a74b190732440de5c2dcd38aaf5683231232bac246532b96f90673"
+              },
+              {
+                "local_preparation_seconds": 0.02038499992340803,
+                "material_per_party": {
+                  "body_bytes": 200540,
+                  "masks": 762,
+                  "fss_keys": 1220,
+                  "key_bytes": 99112,
+                  "core_triples": 3048,
+                  "carry_triples": 0
+                },
+                "inventory_entries": 48,
+                "dependent_duplex_rounds": 60,
+                "selector_key_bytes_per_party": 30016,
+                "decoder_key_bytes_per_party": 69096,
+                "selector_exchanges": 17,
+                "decoder_exchanges": 43,
+                "selector_lookup_key_bytes_per_party": 0,
+                "decoder_lookup_key_bytes_per_party": 45844,
+                "direct_table_bytes_per_party": 1728,
+                "packed_point_key_bytes_per_party": 38368,
+                "online_seconds": 1.0850396249443293,
+                "directed_tcp_bytes": [
+                  67847,
+                  67847
+                ],
+                "position": 15,
+                "context": 16,
+                "kv_words": 512,
+                "kv_sha256": "7f48990446a4f62e1204b31e7efb175320378eed42276378be5e38b83397f5ae",
+                "token_share_payload_bytes": 298,
+                "projected_rows_by_layer": [
+                  1,
+                  16
+                ],
+                "token": 15,
+                "embedding_sha256": "c3542a276e09194369ce479099ac9b632a5522259344c9066bbdd99356b84627"
+              }
+            ],
+            "wan": {
+              "schema": "pllm.native_wan.v1",
+              "backend": "native-shared-tcp-pacer",
+              "enforced": true,
+              "conditions": {
+                "schema": "pllm.wan_conditions.v1",
+                "download_mbps": 100.0,
+                "upload_mbps": 40.0,
+                "parties": [],
+                "role_parties": []
+              },
+              "conditions_digest": "a176039fdafccebecdf05b665d08b3b63fc0600df91aa6c155354c2474f74cdb",
+              "role_parties": {
+                "anchor": "anchor",
+                "worker": "worker"
+              },
+              "burst_bytes": 16384,
+              "read_chunk_bytes": 8192,
+              "max_connections": 32,
+              "elapsed_seconds": 18.66993354121223,
+              "parties": {
+                "anchor": {
+                  "upload": {
+                    "bytes_per_second": 5000000.0,
+                    "admitted_bytes": 876625
+                  },
+                  "download": {
+                    "bytes_per_second": 12500000.0,
+                    "admitted_bytes": 876625
+                  }
+                },
+                "worker": {
+                  "upload": {
+                    "bytes_per_second": 5000000.0,
+                    "admitted_bytes": 876625
+                  },
+                  "download": {
+                    "bytes_per_second": 12500000.0,
+                    "admitted_bytes": 876625
+                  }
+                }
+              },
+              "directed_stream_bytes": {
+                "anchor->worker": 876625,
+                "worker->anchor": 876625
+              },
+              "total_stream_bytes": 1753250,
+              "client_stream_bytes": 0,
+              "scope": "rate-admitted TCP payload; HTTP/WebSocket/TLS framing included; each directed stream counted once",
+              "excluded": [
+                "IP/TCP headers, ACKs and retransmissions",
+                "telemetry",
+                "checkpoint distribution"
+              ],
+              "link_conditions": {
+                "schema": "pllm.link_conditions.v1",
+                "latency_ms": 15.0,
+                "bytes_per_second": null,
+                "loss_fraction": 0.0,
+                "seed": 42
+              },
+              "link_conditions_digest": "50e0408d077ce18043ab43eb6d3000e14a0195b3a200bec426683cab1844d54f",
+              "delay_scope": "per-inter-party-direction propagation after rate admission; no TCP handshake emulation",
+              "delay_buffer_bytes": 8388608,
+              "delay_slots": 1024,
+              "delayed_chunks": 2,
+              "peak_delayed_chunks": 4
+            },
+            "depleted_entries_by_party": [
+              0,
+              0
+            ],
+            "peers_closed": true,
+            "peer_tcp_bytes": 1753250,
+            "dependent_duplex_rounds": 960
+          },
+          "stock_after_response": "empty",
+          "stock_after_refill": "ready",
+          "pre_stocked_response_seconds": 18.67049075011164,
+          "full_cycle_seconds": 19.801387208979577,
+          "replacement": {
+            "session_id": "2deb782f42594531aa6e0372fd13d4a1",
+            "schedule_digest": "5aed8f8c71092eee0665cd6896934680a250e1916ec409dcc176861d0e377283",
+            "dealer_issue_and_encode_seconds": 0.3722067503258586,
+            "dealer_delivery": {
+              "seconds": 1.1169110420159996,
+              "first_frame_ready_seconds": 0.011901000048965216,
+              "dealer_role": "anchor",
+              "transfers": [
+                {
+                  "destination": "party-0",
+                  "encoded_bytes": 2734529,
+                  "tcp_stream_bytes": 2734597,
+                  "seconds": 1.1193373752757907,
+                  "steps": [
+                    {
+                      "step": 0,
+                      "final": false,
+                      "encoded_bytes": 109902,
+                      "tcp_stream_bytes": 109906,
+                      "arrived_seconds": 0.06516958307474852
+                    },
+                    {
+                      "step": 1,
+                      "final": false,
+                      "encoded_bytes": 118266,
+                      "tcp_stream_bytes": 118270,
+                      "arrived_seconds": 0.11097966693341732
+                    },
+                    {
+                      "step": 2,
+                      "final": false,
+                      "encoded_bytes": 120810,
+                      "tcp_stream_bytes": 120814,
+                      "arrived_seconds": 0.16026525013148785
+                    },
+                    {
+                      "step": 3,
+                      "final": false,
+                      "encoded_bytes": 123354,
+                      "tcp_stream_bytes": 123358,
+                      "arrived_seconds": 0.20975475013256073
+                    },
+                    {
+                      "step": 4,
+                      "final": false,
+                      "encoded_bytes": 125898,
+                      "tcp_stream_bytes": 125902,
+                      "arrived_seconds": 0.26212400011718273
+                    },
+                    {
+                      "step": 5,
+                      "final": false,
+                      "encoded_bytes": 128442,
+                      "tcp_stream_bytes": 128446,
+                      "arrived_seconds": 0.3111395421437919
+                    },
+                    {
+                      "step": 6,
+                      "final": false,
+                      "encoded_bytes": 130986,
+                      "tcp_stream_bytes": 130990,
+                      "arrived_seconds": 0.36342024989426136
+                    },
+                    {
+                      "step": 7,
+                      "final": false,
+                      "encoded_bytes": 133530,
+                      "tcp_stream_bytes": 133534,
+                      "arrived_seconds": 0.4175857501104474
+                    },
+                    {
+                      "step": 8,
+                      "final": false,
+                      "encoded_bytes": 136074,
+                      "tcp_stream_bytes": 136078,
+                      "arrived_seconds": 0.4789115418680012
+                    },
+                    {
+                      "step": 9,
+                      "final": false,
+                      "encoded_bytes": 138618,
+                      "tcp_stream_bytes": 138622,
+                      "arrived_seconds": 0.5346307498402894
+                    },
+                    {
+                      "step": 10,
+                      "final": false,
+                      "encoded_bytes": 141162,
+                      "tcp_stream_bytes": 141166,
+                      "arrived_seconds": 0.5903480830602348
+                    },
+                    {
+                      "step": 11,
+                      "final": false,
+                      "encoded_bytes": 143706,
+                      "tcp_stream_bytes": 143710,
+                      "arrived_seconds": 0.6493206671439111
+                    },
+                    {
+                      "step": 12,
+                      "final": false,
+                      "encoded_bytes": 146250,
+                      "tcp_stream_bytes": 146254,
+                      "arrived_seconds": 0.7083011250942945
+                    },
+                    {
+                      "step": 13,
+                      "final": false,
+                      "encoded_bytes": 148794,
+                      "tcp_stream_bytes": 148798,
+                      "arrived_seconds": 0.7672874168492854
+                    },
+                    {
+                      "step": 14,
+                      "final": false,
+                      "encoded_bytes": 151338,
+                      "tcp_stream_bytes": 151342,
+                      "arrived_seconds": 0.8262752499431372
+                    },
+                    {
+                      "step": 15,
+                      "final": false,
+                      "encoded_bytes": 153882,
+                      "tcp_stream_bytes": 153886,
+                      "arrived_seconds": 0.8885286250151694
+                    },
+                    {
+                      "step": 16,
+                      "final": true,
+                      "encoded_bytes": 583517,
+                      "tcp_stream_bytes": 583521,
+                      "arrived_seconds": 1.1193373752757907
+                    }
+                  ]
+                },
+                {
+                  "destination": "party-1",
+                  "encoded_bytes": 2734529,
+                  "tcp_stream_bytes": 2734597,
+                  "seconds": 1.1288120420649648,
+                  "steps": [
+                    {
+                      "step": 0,
+                      "final": false,
+                      "encoded_bytes": 109902,
+                      "tcp_stream_bytes": 109906,
+                      "arrived_seconds": 0.07327387481927872
+                    },
+                    {
+                      "step": 1,
+                      "final": false,
+                      "encoded_bytes": 118266,
+                      "tcp_stream_bytes": 118270,
+                      "arrived_seconds": 0.11942650005221367
+                    },
+                    {
+                      "step": 2,
+                      "final": false,
+                      "encoded_bytes": 120810,
+                      "tcp_stream_bytes": 120814,
+                      "arrived_seconds": 0.1687211669050157
+                    },
+                    {
+                      "step": 3,
+                      "final": false,
+                      "encoded_bytes": 123354,
+                      "tcp_stream_bytes": 123358,
+                      "arrived_seconds": 0.21762516722083092
+                    },
+                    {
+                      "step": 4,
+                      "final": false,
+                      "encoded_bytes": 125898,
+                      "tcp_stream_bytes": 125902,
+                      "arrived_seconds": 0.2698041251860559
+                    },
+                    {
+                      "step": 5,
+                      "final": false,
+                      "encoded_bytes": 128442,
+                      "tcp_stream_bytes": 128446,
+                      "arrived_seconds": 0.32357179187238216
+                    },
+                    {
+                      "step": 6,
+                      "final": false,
+                      "encoded_bytes": 130986,
+                      "tcp_stream_bytes": 130990,
+                      "arrived_seconds": 0.37167133297771215
+                    },
+                    {
+                      "step": 7,
+                      "final": false,
+                      "encoded_bytes": 133530,
+                      "tcp_stream_bytes": 133534,
+                      "arrived_seconds": 0.4311109581030905
+                    },
+                    {
+                      "step": 8,
+                      "final": false,
+                      "encoded_bytes": 136074,
+                      "tcp_stream_bytes": 136078,
+                      "arrived_seconds": 0.49368799990043044
+                    },
+                    {
+                      "step": 9,
+                      "final": false,
+                      "encoded_bytes": 138618,
+                      "tcp_stream_bytes": 138622,
+                      "arrived_seconds": 0.5493723331019282
+                    },
+                    {
+                      "step": 10,
+                      "final": false,
+                      "encoded_bytes": 141162,
+                      "tcp_stream_bytes": 141166,
+                      "arrived_seconds": 0.6050757500343025
+                    },
+                    {
+                      "step": 11,
+                      "final": false,
+                      "encoded_bytes": 143706,
+                      "tcp_stream_bytes": 143710,
+                      "arrived_seconds": 0.6640708749182522
+                    },
+                    {
+                      "step": 12,
+                      "final": false,
+                      "encoded_bytes": 146250,
+                      "tcp_stream_bytes": 146254,
+                      "arrived_seconds": 0.7230257499031723
+                    },
+                    {
+                      "step": 13,
+                      "final": false,
+                      "encoded_bytes": 148794,
+                      "tcp_stream_bytes": 148798,
+                      "arrived_seconds": 0.7820352502167225
+                    },
+                    {
+                      "step": 14,
+                      "final": false,
+                      "encoded_bytes": 151338,
+                      "tcp_stream_bytes": 151342,
+                      "arrived_seconds": 0.8410125421360135
+                    },
+                    {
+                      "step": 15,
+                      "final": false,
+                      "encoded_bytes": 153882,
+                      "tcp_stream_bytes": 153886,
+                      "arrived_seconds": 0.903268082998693
+                    },
+                    {
+                      "step": 16,
+                      "final": true,
+                      "encoded_bytes": 583517,
+                      "tcp_stream_bytes": 583521,
+                      "arrived_seconds": 1.1288120420649648
+                    }
+                  ]
+                }
+              ],
+              "wan": {
+                "schema": "pllm.native_wan.v1",
+                "backend": "native-shared-tcp-pacer",
+                "enforced": true,
+                "conditions": {
+                  "schema": "pllm.wan_conditions.v1",
+                  "download_mbps": 100.0,
+                  "upload_mbps": 40.0,
+                  "parties": [],
+                  "role_parties": []
+                },
+                "conditions_digest": "a176039fdafccebecdf05b665d08b3b63fc0600df91aa6c155354c2474f74cdb",
+                "role_parties": {
+                  "anchor": "anchor",
+                  "party-0": "party-0",
+                  "party-1": "party-1"
+                },
+                "burst_bytes": 16384,
+                "read_chunk_bytes": 8192,
+                "max_connections": 32,
+                "elapsed_seconds": 1.1303108329884708,
+                "parties": {
+                  "anchor": {
+                    "upload": {
+                      "bytes_per_second": 5000000.0,
+                      "admitted_bytes": 5469194
+                    },
+                    "download": {
+                      "bytes_per_second": 12500000.0,
+                      "admitted_bytes": 0
+                    }
+                  },
+                  "party-0": {
+                    "upload": {
+                      "bytes_per_second": 5000000.0,
+                      "admitted_bytes": 0
+                    },
+                    "download": {
+                      "bytes_per_second": 12500000.0,
+                      "admitted_bytes": 2734597
+                    }
+                  },
+                  "party-1": {
+                    "upload": {
+                      "bytes_per_second": 5000000.0,
+                      "admitted_bytes": 0
+                    },
+                    "download": {
+                      "bytes_per_second": 12500000.0,
+                      "admitted_bytes": 2734597
+                    }
+                  }
+                },
+                "directed_stream_bytes": {
+                  "anchor->party-0": 2734597,
+                  "anchor->party-1": 2734597
+                },
+                "total_stream_bytes": 5469194,
+                "client_stream_bytes": 0,
+                "scope": "rate-admitted TCP payload; HTTP/WebSocket/TLS framing included; each directed stream counted once",
+                "excluded": [
+                  "IP/TCP headers, ACKs and retransmissions",
+                  "telemetry",
+                  "checkpoint distribution"
+                ],
+                "link_conditions": {
+                  "schema": "pllm.link_conditions.v1",
+                  "latency_ms": 15.0,
+                  "bytes_per_second": null,
+                  "loss_fraction": 0.0,
+                  "seed": 42
+                },
+                "link_conditions_digest": "50e0408d077ce18043ab43eb6d3000e14a0195b3a200bec426683cab1844d54f",
+                "delay_scope": "per-inter-party-direction propagation after rate admission; no TCP handshake emulation",
+                "delay_buffer_bytes": 8388608,
+                "delay_slots": 1024,
+                "delayed_chunks": 4,
+                "peak_delayed_chunks": 15
+              },
+              "mode": "streamed"
+            },
+            "holder_expansion_seconds": 0.18954887613654137,
+            "holders": [
+              {
+                "holder_expansion_seconds": 0.09832691913470626,
+                "ready_bytes": 2439719,
+                "prepared_point_prefix_bytes": 316992
+              },
+              {
+                "holder_expansion_seconds": 0.09122195700183511,
+                "ready_bytes": 2439719,
+                "prepared_point_prefix_bytes": 316992
+              }
+            ],
+            "material_body_bytes_per_party": 2733271,
+            "key_bytes_per_party": 1417743,
+            "floor_elements": 11757,
+            "ready_entries_per_party": 768,
+            "seconds": 1.1308836247771978,
+            "graph_fingerprint": "24b85d831f945dab0a0eb6c0d8777fd66a6d33340dca661adb1302d7e8050d55",
+            "selector_key_bytes_per_party": 480256,
+            "decoder_key_bytes_per_party": 937487
+          }
+        }
+      ],
+      "retired_replacement_session_id": "2deb782f42594531aa6e0372fd13d4a1",
+      "committed_tokens": 32,
+      "full_wall_seconds": 40.17230183305219,
+      "cold_wall_seconds": 41.36893391609192,
+      "pre_stocked_wall_seconds": 37.899000874720514,
+      "peer_step_seconds": 37.80971958581358,
+      "full_tokens_per_second": 0.7965687436329989,
+      "cold_tokens_per_second": 0.7735273058983148,
+      "pre_stocked_tokens_per_second": 0.844349435642899,
+      "peer_step_tokens_per_second": 0.846343224719566,
+      "full_dealer_tcp_bytes": 10938388,
+      "cold_dealer_tcp_bytes": 16407582,
+      "peer_tcp_bytes": 3506500,
+      "full_dealer_and_peer_tcp_bytes": 14444888,
+      "cold_dealer_and_peer_tcp_bytes": 19914082,
+      "dependent_duplex_rounds_per_response": 960,
+      "rounds_by_decision": [
+        60,
+        60,
+        60,
+        60,
+        60,
+        60,
+        60,
+        60,
+        60,
+        60,
+        60,
+        60,
+        60,
+        60,
+        60,
+        60
+      ],
+      "prompt_share_value_bytes_per_response": 256,
+      "token_share_payload_bytes": 9500,
+      "single_opening": true,
+      "fused_decoder": true,
+      "split_selector_levels": 5,
+      "packed_split_two_exchange": true,
+      "split_comparison_bound": 15288,
+      "packed_attention_values": true,
+      "probability_methods": [
+        "serial_indexed",
+        "serial_indexed"
+      ],
+      "score_encodings": [
+        "interval",
+        "interval"
+      ],
+      "norm_lookups": [
+        "square_inverse_tail_interval",
+        "square_inverse_interval"
+      ],
+      "gate_fusions": [
+        "projection_product",
+        "linearized_projection"
+      ],
+      "parallel_winner_moves": false,
+      "selector_arities": [
+        2,
+        2,
+        2,
+        4,
+        8
+      ],
+      "interval_decoder": true,
+      "stream_refill": true,
+      "step_exchange_target": 60,
+      "selector_exchanges_by_decision": [
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17,
+        17
+      ],
+      "decoder_exchanges_by_decision": [
+        43,
+        43,
+        43,
+        43,
+        43,
+        43,
+        43,
+        43,
+        43,
+        43,
+        43,
+        43,
+        43,
+        43,
+        43,
+        43
+      ],
+      "selector_key_bytes_per_party": 480256,
+      "decoder_key_bytes_per_party": 937487,
+      "peak_key_bytes_per_party": 1417743,
+      "peak_continuation_exchanges": 60,
+      "arm": "transformed",
+      "compressed_moves": false,
+      "folded_gate_layers": [
+        1
+      ],
+      "batched_folded_gate_layers": [
+        1
+      ]
+    }
+  ]
+}
