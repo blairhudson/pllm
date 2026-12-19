@@ -11,7 +11,7 @@ from .shared_dpf import DpfReferenceError, pack_bit_shares, unpack_bit_shares
 from .shared_dpf_native import prepare_point_keys
 from .shared_indexed import IndexedLookup, IndexedPartyInventory
 from .shared_score_fusion import ScoreFusionInventory, ScoreFusionParty
-from .shared_mlp import NetworkGateFusion, SharedMLPWeights, _network_gate_lookup
+from .shared_mlp import NetworkGateFusion, SharedMLPWeights, _network_gate_plan
 from .shared_mpc import (
     BeaverTripleShare,
     ExactSessionAdmission,
@@ -819,13 +819,15 @@ class NetworkSharedMLP:
             bounds = self.bounds(hidden_bound, scale)
             if bounds.gate > scale:
                 raise SharedMPCError("quadratic SiLU is calibrated only for gate values in [-1, 1]")
-            lookup, reuse = _network_gate_lookup(
+            lookup, reuse, linearized = _network_gate_plan(
                 self.weights, hidden.shape, hidden_bound=hidden_bound, scale=scale, prefix=self.prefix,
                 method=gate_fusion,
             )
             if lookup is not None:
                 self.party.check_indexed_lookup(lookup)
-            return await self._run(hidden, bounds, batch_gate_up=batch_gate_up, lookup=lookup, reuse=reuse)
+            return await self._run(
+                hidden, bounds, batch_gate_up=batch_gate_up, lookup=lookup, reuse=reuse, linearized=linearized,
+            )
         except BaseException as exc:
             if gate_fusion is not None:
                 self.party.preprocessing.cancel()
@@ -835,9 +837,17 @@ class NetworkSharedMLP:
     async def _run(
         self, hidden: SharedTensor, bounds: SharedMLPBounds, *, batch_gate_up: bool,
         lookup: IndexedLookup | None, reuse: GateProjectionReuse | None = None,
+        linearized: PublicQuantizedMatrix | None = None,
     ) -> SharedTensor:
         scale, hidden_bound = hidden.scale, bounds.hidden
-        if reuse is not None:
+        if linearized is not None:
+            activation, _ = await self.party.quantized_linear(
+                hidden, linearized, f"{self.prefix}.gate_linearized", signed_bound=hidden_bound,
+            )
+            up, _ = await self.party.quantized_linear(
+                hidden, self.weights.up_matrix, f"{self.prefix}.up_quantize", signed_bound=hidden_bound,
+            )
+        elif reuse is not None:
             result, projected = await self._lookup_projection(hidden, bounds, reuse)
             if reuse.fused_product:
                 product = SharedTensor(result.session_id, result.tensor_id, result.party,
@@ -878,7 +888,7 @@ class NetworkSharedMLP:
             )
             if gate_bound != bounds.gate or up_bound != bounds.up:
                 raise SharedMPCError("network shared MLP quantization bound mismatch")
-        if reuse is None:
+        if reuse is None and linearized is None:
             if lookup is None:
                 activation = await self._activate(gate, bounds)
             else:

@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import hashlib
+from collections.abc import Callable
 from contextlib import nullcontext
 from dataclasses import asdict, replace
 from math import prod
 from time import perf_counter
 from uuid import uuid4
+
+import numpy as np
 
 from pllm.deployment.network import LinkConditions, integer
 from pllm.deployment.wan import BENCHMARK_WAN
@@ -25,9 +28,11 @@ from pllm.runtime.shared_native_arithmetic import NativeArithmeticExecutor
 from pllm.runtime.shared_norm_probe import exact_probe_schedule, party_truncation
 from pllm.runtime.shared_session import SessionStatus, SharedSessionCommitment
 from pllm.runtime.shared_vocabulary_delivery import issue_vocabulary_packets
-from pllm.runtime.shared_wide import prepare_wide_steps
+from pllm.runtime.shared_vocabulary_feedback import VocabularyFeedbackPlan
+from pllm.runtime.shared_wide import packed_split_key_bytes, prepare_wide_steps
 
 from .shared_cycle_probe import _deliver_packets
+from .shared_graph_scale_probe import vocabulary_graph_scale_fixture
 from .shared_layer_probe import _PreparedSharedSteps, execute_shared_steps
 from .shared_vocabulary_probe import (
     _TRUNCATION, _VocabularyFeedbackExecution, _feedback_oracle, _validate_feedback_prompt, vocabulary_fixture,
@@ -35,6 +40,8 @@ from .shared_vocabulary_probe import (
 from .shared_vocabulary_radix_probe import vocabulary_radix_admission_refusals
 
 _FINGERPRINTS = tuple(hashlib.sha256(role.encode()).hexdigest() for role in ("anchor", "worker"))
+
+VocabularyPlanTransform = Callable[[VocabularyFeedbackPlan], VocabularyFeedbackPlan]
 
 
 def _wide_schedule(plan, digest):
@@ -49,17 +56,20 @@ def _wide_schedule(plan, digest):
     return stages, lookups
 
 
-def _issue_wide_packets(digest, schedule):
+def _issue_wide_packets(digest, schedule, *, packed_split_operations=frozenset()):
     stages, lookups = schedule
     limits = lookups.residual if lookups else (ADAPTIVE_FLOOR_LIMIT, ADAPTIVE_KEY_LIMIT, ADAPTIVE_BODY_LIMIT)
     wide_steps = [(slots, core) for slots, core, _ in stages]
-    allocation = GlobalFloorSchedule.from_wide_steps(wide_steps, lookups=lookups, wide_arithmetic=True)
+    allocation = GlobalFloorSchedule.from_wide_steps(
+        wide_steps, lookups=lookups, wide_arithmetic=True, packed_split_operations=packed_split_operations,
+    )
     with adaptive_comparison_policy(AdaptiveComparisonPolicy(), global_schedule=allocation):
         issued = prepare_wide_steps(
             uuid4().hex, lookups.graph_digest if lookups else digest, wide_steps,
             opened_element_budget=limits[0], max_key_bytes_per_party=limits[1],
             max_material_body_bytes_per_party=limits[2], wide_arithmetic=True, adaptive_comparisons=True,
             pack_short_controls=True, pack_wide_controls=True, for_delivery=True,
+            packed_split_operations=packed_split_operations,
         )
     try:
         steps = []
@@ -67,14 +77,17 @@ def _issue_wide_packets(digest, schedule):
         for index, ((floors, core), step, slots) in enumerate(
             zip(wide_steps, issued.steps, lookup_stages, strict=True), start=1,
         ):
-            # Vocabulary owns a committed operation prefix and uses only packed
-            # 16-bit floors and one Beaver exchange per record-move slot.
+            # Selector slots retain their committed prefix across move implementations.
             selector_prefix = f"vocabulary.{index}."
             selector_floors = [slot for slot in floors if slot.operation_id.startswith(selector_prefix)]
             if not selector_floors or any(slot.bits != WIDE_ARITHMETIC_BITS for slot in selector_floors):
                 raise SharedMPCError("single-opening selector differs from packed wide floor schedule")
-            selector_keys = sum(packed_floor_key_bytes(slot.bits, prod(slot.shape)) for slot in selector_floors)
-            selector_rounds = len(selector_floors) + sum(name.startswith(selector_prefix) for name in core)
+            selector_keys = sum(
+                packed_split_key_bytes(prod(slot.shape)) if slot.operation_id in packed_split_operations
+                else packed_floor_key_bytes(slot.bits, prod(slot.shape)) for slot in selector_floors
+            )
+            selector_rounds = sum(3 if slot.operation_id in packed_split_operations else 1
+                                  for slot in selector_floors) + sum(name.startswith(selector_prefix) for name in core)
             ledger = asdict(step.material)
             ledger["masks"] += sum(slot.elements for slot in slots)
             ledger["key_bytes"] += sum(slot.key_bytes for slot in slots)
@@ -106,7 +119,9 @@ async def _prepare_row(link, plan, prompt, schedule, native_threads):
     wide = plan.vocabulary.single_opening
     try:
         if wide:
-            admission, packets, steps = _issue_wide_packets(digest, stages)
+            admission, packets, steps = _issue_wide_packets(
+                digest, stages, packed_split_operations=plan.packed_split_operations(),
+            )
         else:
             admission, packets, issued = issue_vocabulary_packets(digest, *stages)
             steps = [
@@ -265,7 +280,7 @@ async def _measure_cycles(link, plan, prompt, expected, count, native_threads, c
     if wide:
         steps = cycles[0]["execution"]["steps"]
         metrics.update(
-            single_opening=True, fused_decoder=fused_decoder,
+            single_opening=True, fused_decoder=fused_decoder, split_selector_levels=plan.vocabulary.split_selector_levels,
             selector_exchanges_by_decision=[step["selector_exchanges"] for step in steps],
             decoder_exchanges_by_decision=[step["decoder_exchanges"] for step in steps],
             selector_key_bytes_per_party=initial["selector_key_bytes_per_party"],
@@ -276,50 +291,20 @@ async def _measure_cycles(link, plan, prompt, expected, count, native_threads, c
     return metrics
 
 
-async def run_shared_vocabulary_cycle_probe(
-    *, cycles=2, decisions=3, rtt_ms=30, native_threads=0, candidates=256,
-    single_opening=False, fused_decoder=False, compact_head=False,
-) -> dict:
-    """Run replenished private vocabulary responses with exact whole-prefix verification."""
-    integer(cycles, "cycles", minimum=2, maximum=16)
-    integer(decisions, "decisions", minimum=3, maximum=64)
-    integer(rtt_ms, "rtt_ms", minimum=1, maximum=100)
-    integer(native_threads, "native_threads", minimum=0, maximum=8)
-    if any(type(mode) is not bool for mode in (single_opening, fused_decoder, compact_head)):
-        raise ValueError("vocabulary cycle modes must be boolean")
-    if (fused_decoder or compact_head) and not single_opening:
-        raise ValueError("fused decoder and compact head require single opening")
-    integer(candidates, "candidates", minimum=4, maximum=1024 if single_opening else 256)
-    if candidates & (candidates - 1):
-        raise ValueError("candidates must be a power of two")
-    fixture, prompt = vocabulary_fixture(candidates, decisions=decisions, single_opening=single_opening)
-    baseline = fixture if single_opening else replace(fixture, vocabulary=replace(fixture.vocabulary, algorithm="radix_fss"))
-    _validate_feedback_prompt(baseline, prompt)
-    expected = tuple(_feedback_oracle(baseline, prompt))
-    began = perf_counter()
-    plan = baseline
-    certificate = None
-    if compact_head:
-        from pllm.runtime.shared_vocabulary_transform import compact_vocabulary_plan
+def _validate_full_head_transform(baseline, plan):
+    if not isinstance(plan, VocabularyFeedbackPlan):
+        raise TypeError("vocabulary cycle transform must return a VocabularyFeedbackPlan")
+    vocabulary = plan.vocabulary
+    if (plan.decisions != baseline.decisions or len(plan.layers) != len(baseline.layers)
+            or vocabulary.single_opening != baseline.vocabulary.single_opening
+            or vocabulary.original_ids is not None or vocabulary.original_count is not None
+            or vocabulary.embedding_scale != baseline.vocabulary.embedding_scale
+            or not np.array_equal(vocabulary.embeddings, baseline.vocabulary.embeddings)
+            or not np.array_equal(plan.head_weight, baseline.head_weight)):
+        raise ValueError("vocabulary cycle transform must preserve the full head, embeddings, and response shape")
 
-        plan, certificate = compact_vocabulary_plan(plan)
-    if fused_decoder:
-        from pllm.runtime.shared_vocabulary_decoder import fused_vocabulary_plan
 
-        plan = fused_vocabulary_plan(plan)
-    precomputed = replace(plan, precompute_embeddings=True)
-    compile_seconds = perf_counter() - began
-    link = LinkConditions(latency_ms=rtt_ms / 2)
-    variants = [(precomputed, compile_seconds)]
-    if not single_opening:
-        variants.insert(0, (baseline, 0.0))
-    arithmetic = NativeArithmeticExecutor(threads=native_threads) if native_threads and single_opening else None
-    with arithmetic.activate() if arithmetic else nullcontext():
-        arms = [
-            await _measure_cycles(link, plan, prompt, expected, cycles, native_threads, elapsed,
-                                  fused_decoder=fused_decoder)
-            for plan, elapsed in variants
-        ]
+def _check_cycle_parity(arms):
     sessions = set()
     parity = None
     for arm in arms:
@@ -337,10 +322,101 @@ async def run_shared_vocabulary_cycle_probe(
                 parity = values
             elif parity != values:
                 raise SharedMPCError("vocabulary cycles disagree on exact token, embedding or resident KV")
+
+
+async def run_shared_vocabulary_cycle_probe(
+    *, cycles=2, decisions=3, rtt_ms=30, native_threads=0, candidates=256, width=4,
+    single_opening=False, fused_decoder=False, compact_head=False, compressed_moves=False,
+    split_selector_levels=0, fold_gates=False, transformed_only=False, transform: VocabularyPlanTransform | None = None,
+) -> dict:
+    """Measure exact replenished feedback.
+
+    Width 16 and custom transforms compare against the original fixture.
+    The transform receives the comparison arm after the built-in options.
+    With transformed_only, skip the original arm's WAN execution. Every arm
+    still verifies all tokens, embeddings, and resident KV against the original
+    integer oracle.
+    """
+    integer(cycles, "cycles", minimum=2, maximum=16)
+    integer(decisions, "decisions", minimum=3, maximum=64)
+    integer(rtt_ms, "rtt_ms", minimum=1, maximum=100)
+    integer(native_threads, "native_threads", minimum=0, maximum=8)
+    if type(width) is not int or width not in (4, 16):
+        raise ValueError("vocabulary cycle width must be 4 or 16")
+    if any(type(mode) is not bool
+           for mode in (single_opening, fused_decoder, compact_head, compressed_moves, fold_gates, transformed_only)):
+        raise ValueError("vocabulary cycle modes must be boolean")
+    if fold_gates and not fused_decoder:
+        raise ValueError("gate folding requires a fused decoder")
+    if width == 16 and not single_opening:
+        raise ValueError("width 16 requires single opening")
+    if compact_head and (width == 16 or transform is not None):
+        raise ValueError("width 16 and custom transforms require a full head")
+    if (fused_decoder or compact_head or compressed_moves) and not single_opening:
+        raise ValueError("fused decoder, compact head, and compressed moves require single opening")
+    integer(candidates, "candidates", minimum=4, maximum=1024 if single_opening else 256)
+    if candidates & (candidates - 1):
+        raise ValueError("candidates must be a power of two")
+    integer(split_selector_levels, "split_selector_levels", minimum=0, maximum=candidates.bit_length() - 1)
+    if split_selector_levels and not single_opening:
+        raise ValueError("split selector levels require single opening")
+    if width == 16:
+        baseline, prompt = vocabulary_graph_scale_fixture(
+            width=16, decisions=decisions, candidates=candidates, single_opening=True,
+        )
+    else:
+        baseline, prompt = vocabulary_fixture(candidates, decisions=decisions, single_opening=single_opening)
+        if not single_opening:
+            baseline = replace(baseline, vocabulary=replace(baseline.vocabulary, algorithm="radix_fss"))
+    _validate_feedback_prompt(baseline, prompt)
+    expected = tuple(_feedback_oracle(baseline, prompt))
+    began = perf_counter()
+    plan = baseline
+    certificate = None
+    if compact_head:
+        from pllm.runtime.shared_vocabulary_transform import compact_vocabulary_plan
+
+        plan, certificate = compact_vocabulary_plan(plan)
+    if fused_decoder:
+        from pllm.runtime.shared_vocabulary_decoder import fused_vocabulary_plan
+
+        plan = fused_vocabulary_plan(plan)
+    if compressed_moves or split_selector_levels:
+        plan = replace(plan, vocabulary=replace(
+            plan.vocabulary, compressed_moves=compressed_moves, split_selector_levels=split_selector_levels,
+        ))
+    plan = replace(plan, precompute_embeddings=True)
+    if fold_gates:
+        from pllm.runtime.shared_vocabulary_width import width_vocabulary_plan
+
+        plan = width_vocabulary_plan(plan)
+    if transform is not None:
+        plan = transform(plan)
+        _validate_full_head_transform(baseline, plan)
+    compile_seconds = perf_counter() - began
+    link = LinkConditions(latency_ms=rtt_ms / 2)
+    variants = [("transformed", plan, compile_seconds, fused_decoder)]
+    compare_original = not single_opening or width == 16 or transform is not None or compressed_moves
+    if compare_original and not transformed_only:
+        variants.insert(0, ("baseline", baseline, 0.0, False))
+    arithmetic = NativeArithmeticExecutor(threads=native_threads) if native_threads and single_opening else None
+    arms = []
+    with arithmetic.activate() if arithmetic else nullcontext():
+        for name, variant, elapsed, fused in variants:
+            arm = await _measure_cycles(link, variant, prompt, expected, cycles, native_threads, elapsed,
+                                        fused_decoder=fused)
+            arm.update(arm=name, compressed_moves=variant.vocabulary.compressed_moves)
+            arm["folded_gate_layers"] = [
+                i for i, layer in enumerate(variant.layers) if layer.gate_fusion == "linearized_projection"
+            ]
+            arms.append(arm)
+    _check_cycle_parity(arms)
     metrics = dict(
         schema="pllm.shared_vocabulary_cycle_probe.v1", candidates=candidates, decisions_per_response=decisions,
-        cycles_per_arm=cycles, native_threads=native_threads, conditions=BENCHMARK_WAN.to_spec(), rtt_ms=rtt_ms,
-        scope=("generated two-layer width-four decoder; trusted local dealer; role-bound records and authenticated "
+        width=width, cycles_per_arm=cycles, native_threads=native_threads, conditions=BENCHMARK_WAN.to_spec(),
+        rtt_ms=rtt_ms, parity_verified=True,
+        scope=(f"generated two-layer width-{'four' if width == 4 else '16'} decoder; "
+               "trusted local dealer; role-bound records and authenticated "
                "peer sessions over paced TCP; client shares in process; integer oracle outside peer timers"),
         refusals=vocabulary_radix_admission_refusals(), arms=arms,
     )

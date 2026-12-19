@@ -92,11 +92,14 @@ def _binary_arms(plan, transform, include_integrated):
 
 
 def vocabulary_graph_scale_fixture(
-    *, width: int, decisions: int, candidates: int,
+    *, width: int, decisions: int, candidates: int, single_opening: bool = False,
 ) -> tuple[VocabularyFeedbackPlan, np.ndarray]:
-    """Use the same layers and prompt with the stock serial vocabulary runner."""
-    if candidates not in VOCABULARIES[1:]:
-        raise ValueError(f"choose a serial vocabulary from {VOCABULARIES[1:]}")
+    """Reuse the graph scale layers and seeds for serial vocabulary feedback."""
+    if type(single_opening) is not bool:
+        raise ValueError("single_opening must be boolean")
+    counts = (*VOCABULARIES[1:], 512, 1024) if single_opening else VOCABULARIES[1:]
+    if candidates not in counts:
+        raise ValueError(f"choose a serial vocabulary from {counts}")
     integer(decisions, "decisions", minimum=1, maximum=64)
     binary, prompt = graph_scale_fixture(width=width, decisions=2)
     # The serial runner has stock exact layers and a distinct vocabulary inventory.
@@ -108,7 +111,10 @@ def vocabulary_graph_scale_fixture(
     embeddings = rng.integers(-76, 77, size=(candidates, width), dtype=np.int64)
     head = rng.integers(-4, 5, size=(candidates, width), dtype=np.int8)
     bound = int(np.abs(head.astype(np.int64)).sum(axis=1).max()) * layers[-1].output_bound
-    vocabulary = PrivateVocabularyPlan(embeddings, bound, layers[0].attention.scale)
+    vocabulary = PrivateVocabularyPlan(
+        embeddings, bound, layers[0].attention.scale, algorithm="radix_fss" if single_opening else "tree",
+        single_opening=single_opening,
+    )
     return VocabularyFeedbackPlan(layers, vocabulary, head, decisions), prompt
 
 

@@ -67,7 +67,9 @@ class SharedLayerPlan:
             raise SharedMPCError("RMSNorm tail fusion flag must be Boolean")
         check_norm_lookup_method(self.norm_lookup, staircase=self.staircase_norm)
         if self.gate_fusion is not None and (type(self.gate_fusion) is not str
-                                              or self.gate_fusion not in ("dense", "interval", *PROJECTION_FUSIONS)):
+                                               or self.gate_fusion not in (
+                                                   "dense", "interval", "linearized_projection", *PROJECTION_FUSIONS,
+                                               )):
             raise SharedMPCError("unsupported shared layer gate fusion")
 
     @property
@@ -104,7 +106,7 @@ class SharedLayerPlan:
         return residual + SharedMLPBounds.for_weights(self.mlp, normalized, self.attention.scale).output
 
     def _mlp_execution_bound(self, residual: int, normalized: int) -> int:
-        if self.gate_fusion not in PROJECTION_FUSIONS or not self.staircase_norm:
+        if self.gate_fusion not in (*PROJECTION_FUSIONS, "linearized_projection") or not self.staircase_norm:
             return normalized
         staircase_bound = self.before_mlp.staircase_output_bound(
             residual, compact_staircase=self.compact_norm_staircase

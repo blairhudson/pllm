@@ -22,7 +22,9 @@ from .shared_mpc import (
 )
 from .shared_projection_reuse import GateProjectionReuse
 
-NetworkGateFusion = GateFusion | Literal["projection_interval", "projection_vector", "projection_product"]
+NetworkGateFusion = GateFusion | Literal[
+    "projection_interval", "projection_vector", "projection_product", "linearized_projection",
+]
 PROJECTION_FUSIONS = ("projection_interval", "projection_vector", "projection_product")
 
 
@@ -68,11 +70,30 @@ class SharedMLPWeights:
         object.__setattr__(self, "down_matrix", matrices[2])
 
 
-def _network_gate_lookup(
+def linearized_gate_projection(
+    gate: PublicQuantizedMatrix, hidden_bound: int, scale: int,
+) -> PublicQuantizedMatrix | None:
+    """Fold the quadratic activation into the gate projection when exact."""
+    raw_bound = gate.scaled_bound(hidden_bound)
+    bound = -(-raw_bound // gate.scale)
+    # Even at negative odd g, floor(g/2 + g*g/(4*S)) equals floor(g/2)
+    # if the nonnegative correction is strictly below one half.
+    if bound * bound >= 2 * scale or gate.scale >= 1 << 62:
+        return None
+    # floor(floor(raw/D)/2) is floor(raw/(2*D)) for either sign.
+    return PublicQuantizedMatrix(gate.coefficients, gate.row_multipliers, 2 * gate.scale)
+
+
+def _network_gate_plan(
     weights: SharedMLPWeights, shape: tuple[int, ...], *,
     hidden_bound: int, scale: int, prefix: str, method: NetworkGateFusion | None,
-) -> tuple[IndexedLookup | None, GateProjectionReuse | None]:
+) -> tuple[IndexedLookup | None, GateProjectionReuse | None, PublicQuantizedMatrix | None]:
     gate, up = weights.gate_matrix, weights.up_matrix
+    if method == "linearized_projection":
+        linearized = linearized_gate_projection(gate, hidden_bound, scale)
+        if linearized is None:
+            raise SharedMPCError("gate projection exceeds the exact linearized activation range")
+        return None, None, linearized
     if method == "projection_product":
         reuse = GateProjectionReuse.compile_product(gate, up, shape, hidden_bound=hidden_bound, scale=scale, prefix=prefix)
         if reuse is None:
@@ -81,16 +102,17 @@ def _network_gate_lookup(
             reuse = GateProjectionReuse.vector_fallback(
                 gate, up, shape, hidden_bound=hidden_bound, scale=scale, prefix=prefix,
             )
-        return (reuse.slot, reuse) if reuse is not None else (None, None)
+        return (reuse.slot, reuse, None) if reuse is not None else (None, None, None)
     if method in PROJECTION_FUSIONS:
         reuse = GateProjectionReuse.compile(
             gate, up, shape, hidden_bound=hidden_bound, scale=scale, prefix=prefix,
             vector=method == "projection_vector",
         )
-        return reuse.slot, reuse
+        return reuse.slot, reuse, None
     if method is None:
-        return None, None
-    return gate_activation_slot(gate, shape, hidden_bound=hidden_bound, scale=scale, prefix=prefix, method=method), None
+        return None, None, None
+    lookup = gate_activation_slot(gate, shape, hidden_bound=hidden_bound, scale=scale, prefix=prefix, method=method)
+    return lookup, None, None
 
 
 def network_mlp_schedule(
@@ -114,7 +136,7 @@ def network_mlp_schedule(
     ):
         raise SharedMPCError("network shared MLP schedule geometry or scales are invalid")
     floors = []
-    lookup, reuse = _network_gate_lookup(
+    lookup, reuse, linearized = _network_gate_plan(
         weights, shape, hidden_bound=hidden_bound, scale=scale, prefix=prefix, method=gate_fusion,
     )
 
@@ -123,7 +145,10 @@ def network_mlp_schedule(
             floors.append((f"{prefix}.{name}.truncate", (*shape[:-1], count * matrix.coefficients.shape[0]),
                            matrix.scale.bit_length() - 1))
 
-    if reuse is not None:
+    if linearized is not None:
+        projection("gate_linearized", linearized)
+        projection("up_quantize", weights.up_matrix)
+    elif reuse is not None:
         if reuse.raw_matrix is None:
             projection("up_quantize", weights.up_matrix)
     elif batch_gate_up:
@@ -134,7 +159,7 @@ def network_mlp_schedule(
     intermediate = (*shape[:-1], weights.gate_matrix.coefficients.shape[0])
     products = {}
     bits = scale.bit_length() - 1
-    if lookup is None:
+    if lookup is None and linearized is None:
         products[f"{prefix}.gate_square"] = intermediate
         floors.append((f"{prefix}.activation_truncate", intermediate, bits + 2))
     if reuse is None or not reuse.fused_product:

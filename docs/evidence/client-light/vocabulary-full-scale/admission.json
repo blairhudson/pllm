@@ -1,0 +1,2007 @@
+{
+  "schema": "pllm.shared_vocabulary_full_scale.v1",
+  "scope": "preissue admission estimates; fused two-layer serial feedback; all candidate rows retained",
+  "continuation_exchange_limit": 64,
+  "horizon_search_limit": 64,
+  "profiles": [
+    {
+      "width": 4,
+      "candidates": 256,
+      "requested": {
+        "decisions": 16,
+        "status": "quoted",
+        "binding": [],
+        "minimum_key": {
+          "floor_elements": 7315,
+          "key_bytes": 1977911,
+          "body_bytes": 2950637,
+          "exchanges": 1273,
+          "ring_words": 72459
+        },
+        "maximum_ring_opening_payload_bytes": 14417,
+        "allocated": {
+          "floor_elements": 7315,
+          "key_bytes": 2096821,
+          "body_bytes": 3061321,
+          "exchanges": 1050,
+          "ring_words": 72459
+        },
+        "exchanges_by_decision": [
+          66,
+          60,
+          66,
+          66,
+          66,
+          66,
+          66,
+          66,
+          66,
+          66,
+          66,
+          66,
+          66,
+          66,
+          66,
+          66
+        ],
+        "peak_continuation_exchanges": 66,
+        "continuation_limit": {
+          "limit": 64,
+          "fixed_peak": 59,
+          "binding": [
+            "key_bytes"
+          ],
+          "minimum_key_total": {
+            "floor_elements": 7315,
+            "key_bytes": 2142026,
+            "body_bytes": 3104312,
+            "exchanges": 1048,
+            "ring_words": 72459
+          }
+        }
+      },
+      "frontiers": {
+        "material_admission": {
+          "maximum": {
+            "decisions": 16,
+            "status": "quoted",
+            "binding": [],
+            "minimum_key": {
+              "floor_elements": 7315,
+              "key_bytes": 1977911,
+              "body_bytes": 2950637,
+              "exchanges": 1273,
+              "ring_words": 72459
+            },
+            "maximum_ring_opening_payload_bytes": 14417,
+            "allocated": {
+              "floor_elements": 7315,
+              "key_bytes": 2096821,
+              "body_bytes": 3061321,
+              "exchanges": 1050,
+              "ring_words": 72459
+            },
+            "exchanges_by_decision": [
+              66,
+              60,
+              66,
+              66,
+              66,
+              66,
+              66,
+              66,
+              66,
+              66,
+              66,
+              66,
+              66,
+              66,
+              66,
+              66
+            ],
+            "peak_continuation_exchanges": 66,
+            "continuation_limit": {
+              "limit": 64,
+              "fixed_peak": 59,
+              "binding": [
+                "key_bytes"
+              ],
+              "minimum_key_total": {
+                "floor_elements": 7315,
+                "key_bytes": 2142026,
+                "body_bytes": 3104312,
+                "exchanges": 1048,
+                "ring_words": 72459
+              }
+            }
+          },
+          "first_above": {
+            "decisions": 17,
+            "status": "refused",
+            "binding": [
+              "key_bytes"
+            ],
+            "minimum_key": {
+              "floor_elements": 7873,
+              "key_bytes": 2108295,
+              "body_bytes": 3150749,
+              "exchanges": 1352,
+              "ring_words": 77555
+            },
+            "maximum_ring_opening_payload_bytes": 14417
+          }
+        },
+        "default_continuation": {
+          "maximum": {
+            "decisions": 14,
+            "status": "quoted",
+            "binding": [],
+            "minimum_key": {
+              "floor_elements": 6235,
+              "key_bytes": 1718907,
+              "body_bytes": 2554805,
+              "exchanges": 1115,
+              "ring_words": 62423
+            },
+            "maximum_ring_opening_payload_bytes": 14417,
+            "allocated": {
+              "floor_elements": 6235,
+              "key_bytes": 2068121,
+              "body_bytes": 2884993,
+              "exchanges": 832,
+              "ring_words": 62423
+            },
+            "exchanges_by_decision": [
+              65,
+              59,
+              59,
+              59,
+              59,
+              59,
+              59,
+              59,
+              59,
+              59,
+              59,
+              59,
+              59,
+              59
+            ],
+            "peak_continuation_exchanges": 59,
+            "continuation_limit": {
+              "limit": 64,
+              "fixed_peak": 59,
+              "binding": [],
+              "minimum_key_total": {
+                "floor_elements": 6235,
+                "key_bytes": 1856626,
+                "body_bytes": 2683722,
+                "exchanges": 920,
+                "ring_words": 62423
+              }
+            }
+          },
+          "first_above": {
+            "decisions": 15,
+            "status": "quoted",
+            "binding": [],
+            "minimum_key": {
+              "floor_elements": 6769,
+              "key_bytes": 1848115,
+              "body_bytes": 2751989,
+              "exchanges": 1194,
+              "ring_words": 67415
+            },
+            "maximum_ring_opening_payload_bytes": 14417,
+            "allocated": {
+              "floor_elements": 6769,
+              "key_bytes": 2095618,
+              "body_bytes": 2984534,
+              "exchanges": 917,
+              "ring_words": 67415
+            },
+            "exchanges_by_decision": [
+              65,
+              59,
+              59,
+              59,
+              59,
+              59,
+              59,
+              59,
+              59,
+              59,
+              61,
+              65,
+              65,
+              65,
+              65
+            ],
+            "peak_continuation_exchanges": 65,
+            "continuation_limit": {
+              "limit": 64,
+              "fixed_peak": 59,
+              "binding": [],
+              "minimum_key_total": {
+                "floor_elements": 6769,
+                "key_bytes": 1998863,
+                "body_bytes": 2893125,
+                "exchanges": 984,
+                "ring_words": 67415
+              }
+            }
+          }
+        },
+        "minimum_key_continuation": {
+          "maximum": {
+            "decisions": 15,
+            "status": "quoted",
+            "binding": [],
+            "minimum_key": {
+              "floor_elements": 6769,
+              "key_bytes": 1848115,
+              "body_bytes": 2751989,
+              "exchanges": 1194,
+              "ring_words": 67415
+            },
+            "maximum_ring_opening_payload_bytes": 14417,
+            "allocated": {
+              "floor_elements": 6769,
+              "key_bytes": 2095618,
+              "body_bytes": 2984534,
+              "exchanges": 917,
+              "ring_words": 67415
+            },
+            "exchanges_by_decision": [
+              65,
+              59,
+              59,
+              59,
+              59,
+              59,
+              59,
+              59,
+              59,
+              59,
+              61,
+              65,
+              65,
+              65,
+              65
+            ],
+            "peak_continuation_exchanges": 65,
+            "continuation_limit": {
+              "limit": 64,
+              "fixed_peak": 59,
+              "binding": [],
+              "minimum_key_total": {
+                "floor_elements": 6769,
+                "key_bytes": 1998863,
+                "body_bytes": 2893125,
+                "exchanges": 984,
+                "ring_words": 67415
+              }
+            }
+          },
+          "first_above": {
+            "decisions": 16,
+            "status": "quoted",
+            "binding": [],
+            "minimum_key": {
+              "floor_elements": 7315,
+              "key_bytes": 1977911,
+              "body_bytes": 2950637,
+              "exchanges": 1273,
+              "ring_words": 72459
+            },
+            "maximum_ring_opening_payload_bytes": 14417,
+            "allocated": {
+              "floor_elements": 7315,
+              "key_bytes": 2096821,
+              "body_bytes": 3061321,
+              "exchanges": 1050,
+              "ring_words": 72459
+            },
+            "exchanges_by_decision": [
+              66,
+              60,
+              66,
+              66,
+              66,
+              66,
+              66,
+              66,
+              66,
+              66,
+              66,
+              66,
+              66,
+              66,
+              66,
+              66
+            ],
+            "peak_continuation_exchanges": 66,
+            "continuation_limit": {
+              "limit": 64,
+              "fixed_peak": 59,
+              "binding": [
+                "key_bytes"
+              ],
+              "minimum_key_total": {
+                "floor_elements": 7315,
+                "key_bytes": 2142026,
+                "body_bytes": 3104312,
+                "exchanges": 1048,
+                "ring_words": 72459
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "width": 4,
+      "candidates": 512,
+      "requested": {
+        "decisions": 8,
+        "status": "quoted",
+        "binding": [],
+        "minimum_key": {
+          "floor_elements": 5331,
+          "key_bytes": 1805927,
+          "body_bytes": 2844493,
+          "exchanges": 657,
+          "ring_words": 80859
+        },
+        "maximum_ring_opening_payload_bytes": 10321,
+        "allocated": {
+          "floor_elements": 5331,
+          "key_bytes": 1957567,
+          "body_bytes": 2987799,
+          "exchanges": 494,
+          "ring_words": 80859
+        },
+        "exchanges_by_decision": [
+          67,
+          61,
+          61,
+          61,
+          61,
+          61,
+          61,
+          61
+        ],
+        "peak_continuation_exchanges": 61,
+        "continuation_limit": {
+          "limit": 64,
+          "fixed_peak": 61,
+          "binding": [],
+          "minimum_key_total": {
+            "floor_elements": 5331,
+            "key_bytes": 1896306,
+            "body_bytes": 2929274,
+            "exchanges": 538,
+            "ring_words": 80859
+          }
+        }
+      },
+      "frontiers": {
+        "material_admission": {
+          "maximum": {
+            "decisions": 9,
+            "status": "quoted",
+            "binding": [],
+            "minimum_key": {
+              "floor_elements": 6049,
+              "key_bytes": 2035031,
+              "body_bytes": 3207285,
+              "exchanges": 738,
+              "ring_words": 91197
+            },
+            "maximum_ring_opening_payload_bytes": 10321,
+            "allocated": {
+              "floor_elements": 6049,
+              "key_bytes": 2096200,
+              "body_bytes": 3264116,
+              "exchanges": 615,
+              "ring_words": 91197
+            },
+            "exchanges_by_decision": [
+              69,
+              63,
+              69,
+              69,
+              69,
+              69,
+              69,
+              69,
+              69
+            ],
+            "peak_continuation_exchanges": 69,
+            "continuation_limit": {
+              "limit": 64,
+              "fixed_peak": 61,
+              "binding": [
+                "key_bytes"
+              ],
+              "minimum_key_total": {
+                "floor_elements": 6049,
+                "key_bytes": 2142495,
+                "body_bytes": 3308125,
+                "exchanges": 602,
+                "ring_words": 91197
+              }
+            }
+          },
+          "first_above": {
+            "decisions": 10,
+            "status": "refused",
+            "binding": [
+              "key_bytes"
+            ],
+            "minimum_key": {
+              "floor_elements": 6779,
+              "key_bytes": 2264723,
+              "body_bytes": 3571541,
+              "exchanges": 819,
+              "ring_words": 101587
+            },
+            "maximum_ring_opening_payload_bytes": 10322
+          }
+        },
+        "default_continuation": {
+          "maximum": {
+            "decisions": 8,
+            "status": "quoted",
+            "binding": [],
+            "minimum_key": {
+              "floor_elements": 5331,
+              "key_bytes": 1805927,
+              "body_bytes": 2844493,
+              "exchanges": 657,
+              "ring_words": 80859
+            },
+            "maximum_ring_opening_payload_bytes": 10321,
+            "allocated": {
+              "floor_elements": 5331,
+              "key_bytes": 1957567,
+              "body_bytes": 2987799,
+              "exchanges": 494,
+              "ring_words": 80859
+            },
+            "exchanges_by_decision": [
+              67,
+              61,
+              61,
+              61,
+              61,
+              61,
+              61,
+              61
+            ],
+            "peak_continuation_exchanges": 61,
+            "continuation_limit": {
+              "limit": 64,
+              "fixed_peak": 61,
+              "binding": [],
+              "minimum_key_total": {
+                "floor_elements": 5331,
+                "key_bytes": 1896306,
+                "body_bytes": 2929274,
+                "exchanges": 538,
+                "ring_words": 80859
+              }
+            }
+          },
+          "first_above": {
+            "decisions": 9,
+            "status": "quoted",
+            "binding": [],
+            "minimum_key": {
+              "floor_elements": 6049,
+              "key_bytes": 2035031,
+              "body_bytes": 3207285,
+              "exchanges": 738,
+              "ring_words": 91197
+            },
+            "maximum_ring_opening_payload_bytes": 10321,
+            "allocated": {
+              "floor_elements": 6049,
+              "key_bytes": 2096200,
+              "body_bytes": 3264116,
+              "exchanges": 615,
+              "ring_words": 91197
+            },
+            "exchanges_by_decision": [
+              69,
+              63,
+              69,
+              69,
+              69,
+              69,
+              69,
+              69,
+              69
+            ],
+            "peak_continuation_exchanges": 69,
+            "continuation_limit": {
+              "limit": 64,
+              "fixed_peak": 61,
+              "binding": [
+                "key_bytes"
+              ],
+              "minimum_key_total": {
+                "floor_elements": 6049,
+                "key_bytes": 2142495,
+                "body_bytes": 3308125,
+                "exchanges": 602,
+                "ring_words": 91197
+              }
+            }
+          }
+        },
+        "minimum_key_continuation": {
+          "maximum": {
+            "decisions": 8,
+            "status": "quoted",
+            "binding": [],
+            "minimum_key": {
+              "floor_elements": 5331,
+              "key_bytes": 1805927,
+              "body_bytes": 2844493,
+              "exchanges": 657,
+              "ring_words": 80859
+            },
+            "maximum_ring_opening_payload_bytes": 10321,
+            "allocated": {
+              "floor_elements": 5331,
+              "key_bytes": 1957567,
+              "body_bytes": 2987799,
+              "exchanges": 494,
+              "ring_words": 80859
+            },
+            "exchanges_by_decision": [
+              67,
+              61,
+              61,
+              61,
+              61,
+              61,
+              61,
+              61
+            ],
+            "peak_continuation_exchanges": 61,
+            "continuation_limit": {
+              "limit": 64,
+              "fixed_peak": 61,
+              "binding": [],
+              "minimum_key_total": {
+                "floor_elements": 5331,
+                "key_bytes": 1896306,
+                "body_bytes": 2929274,
+                "exchanges": 538,
+                "ring_words": 80859
+              }
+            }
+          },
+          "first_above": {
+            "decisions": 9,
+            "status": "quoted",
+            "binding": [],
+            "minimum_key": {
+              "floor_elements": 6049,
+              "key_bytes": 2035031,
+              "body_bytes": 3207285,
+              "exchanges": 738,
+              "ring_words": 91197
+            },
+            "maximum_ring_opening_payload_bytes": 10321,
+            "allocated": {
+              "floor_elements": 6049,
+              "key_bytes": 2096200,
+              "body_bytes": 3264116,
+              "exchanges": 615,
+              "ring_words": 91197
+            },
+            "exchanges_by_decision": [
+              69,
+              63,
+              69,
+              69,
+              69,
+              69,
+              69,
+              69,
+              69
+            ],
+            "peak_continuation_exchanges": 69,
+            "continuation_limit": {
+              "limit": 64,
+              "fixed_peak": 61,
+              "binding": [
+                "key_bytes"
+              ],
+              "minimum_key_total": {
+                "floor_elements": 6049,
+                "key_bytes": 2142495,
+                "body_bytes": 3308125,
+                "exchanges": 602,
+                "ring_words": 91197
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "width": 4,
+      "candidates": 1024,
+      "requested": {
+        "decisions": 4,
+        "status": "quoted",
+        "binding": [],
+        "minimum_key": {
+          "floor_elements": 4627,
+          "key_bytes": 1740703,
+          "body_bytes": 2843101,
+          "exchanges": 341,
+          "ring_words": 87131
+        },
+        "maximum_ring_opening_payload_bytes": 20562,
+        "allocated": {
+          "floor_elements": 4627,
+          "key_bytes": 1801187,
+          "body_bytes": 2900219,
+          "exchanges": 258,
+          "ring_words": 87131
+        },
+        "exchanges_by_decision": [
+          69,
+          63,
+          63,
+          63
+        ],
+        "peak_continuation_exchanges": 63,
+        "continuation_limit": {
+          "limit": 64,
+          "fixed_peak": 63,
+          "binding": [],
+          "minimum_key_total": {
+            "floor_elements": 4627,
+            "key_bytes": 1779452,
+            "body_bytes": 2879438,
+            "exchanges": 284,
+            "ring_words": 87131
+          }
+        }
+      },
+      "frontiers": {
+        "material_admission": {
+          "maximum": {
+            "decisions": 4,
+            "status": "quoted",
+            "binding": [],
+            "minimum_key": {
+              "floor_elements": 4627,
+              "key_bytes": 1740703,
+              "body_bytes": 2843101,
+              "exchanges": 341,
+              "ring_words": 87131
+            },
+            "maximum_ring_opening_payload_bytes": 20562,
+            "allocated": {
+              "floor_elements": 4627,
+              "key_bytes": 1801187,
+              "body_bytes": 2900219,
+              "exchanges": 258,
+              "ring_words": 87131
+            },
+            "exchanges_by_decision": [
+              69,
+              63,
+              63,
+              63
+            ],
+            "peak_continuation_exchanges": 63,
+            "continuation_limit": {
+              "limit": 64,
+              "fixed_peak": 63,
+              "binding": [],
+              "minimum_key_total": {
+                "floor_elements": 4627,
+                "key_bytes": 1779452,
+                "body_bytes": 2879438,
+                "exchanges": 284,
+                "ring_words": 87131
+              }
+            }
+          },
+          "first_above": {
+            "decisions": 5,
+            "status": "refused",
+            "binding": [
+              "key_bytes"
+            ],
+            "minimum_key": {
+              "floor_elements": 5809,
+              "key_bytes": 2177375,
+              "body_bytes": 3557413,
+              "exchanges": 424,
+              "ring_words": 109037
+            },
+            "maximum_ring_opening_payload_bytes": 20562
+          }
+        },
+        "default_continuation": {
+          "maximum": {
+            "decisions": 4,
+            "status": "quoted",
+            "binding": [],
+            "minimum_key": {
+              "floor_elements": 4627,
+              "key_bytes": 1740703,
+              "body_bytes": 2843101,
+              "exchanges": 341,
+              "ring_words": 87131
+            },
+            "maximum_ring_opening_payload_bytes": 20562,
+            "allocated": {
+              "floor_elements": 4627,
+              "key_bytes": 1801187,
+              "body_bytes": 2900219,
+              "exchanges": 258,
+              "ring_words": 87131
+            },
+            "exchanges_by_decision": [
+              69,
+              63,
+              63,
+              63
+            ],
+            "peak_continuation_exchanges": 63,
+            "continuation_limit": {
+              "limit": 64,
+              "fixed_peak": 63,
+              "binding": [],
+              "minimum_key_total": {
+                "floor_elements": 4627,
+                "key_bytes": 1779452,
+                "body_bytes": 2879438,
+                "exchanges": 284,
+                "ring_words": 87131
+              }
+            }
+          },
+          "first_above": {
+            "decisions": 5,
+            "status": "refused",
+            "binding": [
+              "key_bytes"
+            ],
+            "minimum_key": {
+              "floor_elements": 5809,
+              "key_bytes": 2177375,
+              "body_bytes": 3557413,
+              "exchanges": 424,
+              "ring_words": 109037
+            },
+            "maximum_ring_opening_payload_bytes": 20562
+          }
+        },
+        "minimum_key_continuation": {
+          "maximum": {
+            "decisions": 4,
+            "status": "quoted",
+            "binding": [],
+            "minimum_key": {
+              "floor_elements": 4627,
+              "key_bytes": 1740703,
+              "body_bytes": 2843101,
+              "exchanges": 341,
+              "ring_words": 87131
+            },
+            "maximum_ring_opening_payload_bytes": 20562,
+            "allocated": {
+              "floor_elements": 4627,
+              "key_bytes": 1801187,
+              "body_bytes": 2900219,
+              "exchanges": 258,
+              "ring_words": 87131
+            },
+            "exchanges_by_decision": [
+              69,
+              63,
+              63,
+              63
+            ],
+            "peak_continuation_exchanges": 63,
+            "continuation_limit": {
+              "limit": 64,
+              "fixed_peak": 63,
+              "binding": [],
+              "minimum_key_total": {
+                "floor_elements": 4627,
+                "key_bytes": 1779452,
+                "body_bytes": 2879438,
+                "exchanges": 284,
+                "ring_words": 87131
+              }
+            }
+          },
+          "first_above": {
+            "decisions": 5,
+            "status": "refused",
+            "binding": [
+              "key_bytes"
+            ],
+            "minimum_key": {
+              "floor_elements": 5809,
+              "key_bytes": 2177375,
+              "body_bytes": 3557413,
+              "exchanges": 424,
+              "ring_words": 109037
+            },
+            "maximum_ring_opening_payload_bytes": 20562
+          }
+        }
+      }
+    },
+    {
+      "width": 16,
+      "candidates": 256,
+      "requested": {
+        "decisions": 16,
+        "status": "refused",
+        "binding": [
+          "key_bytes"
+        ],
+        "minimum_key": {
+          "floor_elements": 11785,
+          "key_bytes": 2525233,
+          "body_bytes": 3876049,
+          "exchanges": 1273,
+          "ring_words": 98857
+        },
+        "maximum_ring_opening_payload_bytes": 5201
+      },
+      "frontiers": {
+        "material_admission": {
+          "maximum": {
+            "decisions": 13,
+            "status": "quoted",
+            "binding": [],
+            "minimum_key": {
+              "floor_elements": 9355,
+              "key_bytes": 2031213,
+              "body_bytes": 3089649,
+              "exchanges": 1036,
+              "ring_words": 77455
+            },
+            "maximum_ring_opening_payload_bytes": 5201,
+            "allocated": {
+              "floor_elements": 9355,
+              "key_bytes": 2096913,
+              "body_bytes": 3148725,
+              "exchanges": 961,
+              "ring_words": 77455
+            },
+            "exchanges_by_decision": [
+              74,
+              73,
+              74,
+              74,
+              74,
+              74,
+              74,
+              74,
+              74,
+              74,
+              74,
+              74,
+              74
+            ],
+            "peak_continuation_exchanges": 74,
+            "continuation_limit": {
+              "limit": 64,
+              "fixed_peak": 59,
+              "binding": [
+                "key_bytes"
+              ],
+              "minimum_key_total": {
+                "floor_elements": 9355,
+                "key_bytes": 2378655,
+                "body_bytes": 3414303,
+                "exchanges": 856,
+                "ring_words": 77455
+              }
+            }
+          },
+          "first_above": {
+            "decisions": 14,
+            "status": "refused",
+            "binding": [
+              "key_bytes"
+            ],
+            "minimum_key": {
+              "floor_elements": 10153,
+              "key_bytes": 2193933,
+              "body_bytes": 3347801,
+              "exchanges": 1115,
+              "ring_words": 84441
+            },
+            "maximum_ring_opening_payload_bytes": 5201
+          }
+        },
+        "default_continuation": {
+          "maximum": {
+            "decisions": 10,
+            "status": "quoted",
+            "binding": [],
+            "minimum_key": {
+              "floor_elements": 7033,
+              "key_bytes": 1546581,
+              "body_bytes": 2330889,
+              "exchanges": 799,
+              "ring_words": 57385
+            },
+            "maximum_ring_opening_payload_bytes": 5201,
+            "allocated": {
+              "floor_elements": 7033,
+              "key_bytes": 2049505,
+              "body_bytes": 2805769,
+              "exchanges": 596,
+              "ring_words": 57385
+            },
+            "exchanges_by_decision": [
+              65,
+              59,
+              59,
+              59,
+              59,
+              59,
+              59,
+              59,
+              59,
+              59
+            ],
+            "peak_continuation_exchanges": 59,
+            "continuation_limit": {
+              "limit": 64,
+              "fixed_peak": 59,
+              "binding": [],
+              "minimum_key_total": {
+                "floor_elements": 7033,
+                "key_bytes": 1787029,
+                "body_bytes": 2555641,
+                "exchanges": 664,
+                "ring_words": 57385
+              }
+            }
+          },
+          "first_above": {
+            "decisions": 11,
+            "status": "quoted",
+            "binding": [],
+            "minimum_key": {
+              "floor_elements": 7795,
+              "key_bytes": 1707537,
+              "body_bytes": 2581193,
+              "exchanges": 878,
+              "ring_words": 63927
+            },
+            "maximum_ring_opening_payload_bytes": 5201,
+            "allocated": {
+              "floor_elements": 7795,
+              "key_bytes": 2095631,
+              "body_bytes": 2943367,
+              "exchanges": 681,
+              "ring_words": 63927
+            },
+            "exchanges_by_decision": [
+              65,
+              61,
+              61,
+              61,
+              61,
+              61,
+              61,
+              61,
+              61,
+              63,
+              65
+            ],
+            "peak_continuation_exchanges": 65,
+            "continuation_limit": {
+              "limit": 64,
+              "fixed_peak": 59,
+              "binding": [],
+              "minimum_key_total": {
+                "floor_elements": 7795,
+                "key_bytes": 1982861,
+                "body_bytes": 2838499,
+                "exchanges": 728,
+                "ring_words": 63927
+              }
+            }
+          }
+        },
+        "minimum_key_continuation": {
+          "maximum": {
+            "decisions": 11,
+            "status": "quoted",
+            "binding": [],
+            "minimum_key": {
+              "floor_elements": 7795,
+              "key_bytes": 1707537,
+              "body_bytes": 2581193,
+              "exchanges": 878,
+              "ring_words": 63927
+            },
+            "maximum_ring_opening_payload_bytes": 5201,
+            "allocated": {
+              "floor_elements": 7795,
+              "key_bytes": 2095631,
+              "body_bytes": 2943367,
+              "exchanges": 681,
+              "ring_words": 63927
+            },
+            "exchanges_by_decision": [
+              65,
+              61,
+              61,
+              61,
+              61,
+              61,
+              61,
+              61,
+              61,
+              63,
+              65
+            ],
+            "peak_continuation_exchanges": 65,
+            "continuation_limit": {
+              "limit": 64,
+              "fixed_peak": 59,
+              "binding": [],
+              "minimum_key_total": {
+                "floor_elements": 7795,
+                "key_bytes": 1982861,
+                "body_bytes": 2838499,
+                "exchanges": 728,
+                "ring_words": 63927
+              }
+            }
+          },
+          "first_above": {
+            "decisions": 12,
+            "status": "quoted",
+            "binding": [],
+            "minimum_key": {
+              "floor_elements": 8569,
+              "key_bytes": 1869081,
+              "body_bytes": 2834113,
+              "exchanges": 957,
+              "ring_words": 70617
+            },
+            "maximum_ring_opening_payload_bytes": 5201,
+            "allocated": {
+              "floor_elements": 8569,
+              "key_bytes": 2095263,
+              "body_bytes": 3044311,
+              "exchanges": 810,
+              "ring_words": 70617
+            },
+            "exchanges_by_decision": [
+              68,
+              67,
+              67,
+              67,
+              67,
+              67,
+              67,
+              68,
+              68,
+              68,
+              68,
+              68
+            ],
+            "peak_continuation_exchanges": 68,
+            "continuation_limit": {
+              "limit": 64,
+              "fixed_peak": 59,
+              "binding": [
+                "key_bytes"
+              ],
+              "minimum_key_total": {
+                "floor_elements": 8569,
+                "key_bytes": 2180295,
+                "body_bytes": 3124933,
+                "exchanges": 792,
+                "ring_words": 70617
+              }
+            }
+          }
+        }
+      },
+      "split_selector_sensitivity": [
+        {
+          "decisions": 16,
+          "status": "quoted",
+          "binding": [],
+          "minimum_key": {
+            "floor_elements": 11785,
+            "key_bytes": 1982513,
+            "body_bytes": 3437777,
+            "exchanges": 1305,
+            "ring_words": 102953
+          },
+          "maximum_ring_opening_payload_bytes": 5201,
+          "allocated": {
+            "floor_elements": 11785,
+            "key_bytes": 2096341,
+            "body_bytes": 3541165,
+            "exchanges": 1194,
+            "ring_words": 102953
+          },
+          "exchanges_by_decision": [
+            75,
+            71,
+            73,
+            75,
+            75,
+            75,
+            75,
+            75,
+            75,
+            75,
+            75,
+            75,
+            75,
+            75,
+            75,
+            75
+          ],
+          "peak_continuation_exchanges": 75,
+          "continuation_limit": {
+            "limit": 64,
+            "fixed_peak": 61,
+            "binding": [
+              "key_bytes"
+            ],
+            "minimum_key_total": {
+              "floor_elements": 11785,
+              "key_bytes": 2548237,
+              "body_bytes": 3967303,
+              "exchanges": 1050,
+              "ring_words": 102953
+            }
+          },
+          "estimate": true,
+          "split_selector_levels": 1
+        },
+        {
+          "decisions": 16,
+          "status": "quoted",
+          "binding": [],
+          "minimum_key": {
+            "floor_elements": 11785,
+            "key_bytes": 1711153,
+            "body_bytes": 3218641,
+            "exchanges": 1337,
+            "ring_words": 105001
+          },
+          "maximum_ring_opening_payload_bytes": 5201,
+          "allocated": {
+            "floor_elements": 11785,
+            "key_bytes": 2096425,
+            "body_bytes": 3577111,
+            "exchanges": 1119,
+            "ring_words": 105001
+          },
+          "exchanges_by_decision": [
+            71,
+            67,
+            67,
+            68,
+            69,
+            69,
+            69,
+            71,
+            71,
+            71,
+            71,
+            71,
+            71,
+            71,
+            71,
+            71
+          ],
+          "peak_continuation_exchanges": 71,
+          "continuation_limit": {
+            "limit": 64,
+            "fixed_peak": 63,
+            "binding": [
+              "key_bytes"
+            ],
+            "minimum_key_total": {
+              "floor_elements": 11785,
+              "key_bytes": 2398223,
+              "body_bytes": 3862151,
+              "exchanges": 1052,
+              "ring_words": 105001
+            }
+          },
+          "estimate": true,
+          "split_selector_levels": 2
+        },
+        {
+          "decisions": 16,
+          "status": "quoted",
+          "binding": [],
+          "minimum_key": {
+            "floor_elements": 11785,
+            "key_bytes": 1575473,
+            "body_bytes": 3109073,
+            "exchanges": 1369,
+            "ring_words": 106025
+          },
+          "maximum_ring_opening_payload_bytes": 5201,
+          "allocated": {
+            "floor_elements": 11785,
+            "key_bytes": 2096201,
+            "body_bytes": 3595169,
+            "exchanges": 1110,
+            "ring_words": 106025
+          },
+          "exchanges_by_decision": [
+            71,
+            67,
+            67,
+            68,
+            68,
+            68,
+            68,
+            68,
+            68,
+            71,
+            71,
+            71,
+            71,
+            71,
+            71,
+            71
+          ],
+          "peak_continuation_exchanges": 71,
+          "continuation_limit": {
+            "limit": 64,
+            "fixed_peak": 65,
+            "binding": [
+              "fixed_exchanges"
+            ]
+          },
+          "estimate": true,
+          "split_selector_levels": 3
+        },
+        {
+          "decisions": 16,
+          "status": "quoted",
+          "binding": [],
+          "minimum_key": {
+            "floor_elements": 11785,
+            "key_bytes": 1507633,
+            "body_bytes": 3054289,
+            "exchanges": 1401,
+            "ring_words": 106537
+          },
+          "maximum_ring_opening_payload_bytes": 5201,
+          "allocated": {
+            "floor_elements": 11785,
+            "key_bytes": 2096809,
+            "body_bytes": 3604513,
+            "exchanges": 1123,
+            "ring_words": 106537
+          },
+          "exchanges_by_decision": [
+            73,
+            68,
+            69,
+            69,
+            69,
+            69,
+            69,
+            69,
+            69,
+            68,
+            68,
+            71,
+            73,
+            73,
+            73,
+            73
+          ],
+          "peak_continuation_exchanges": 73,
+          "continuation_limit": {
+            "limit": 64,
+            "fixed_peak": 67,
+            "binding": [
+              "fixed_exchanges"
+            ]
+          },
+          "estimate": true,
+          "split_selector_levels": 4
+        }
+      ]
+    },
+    {
+      "width": 16,
+      "candidates": 512,
+      "requested": {
+        "decisions": 8,
+        "status": "quoted",
+        "binding": [],
+        "minimum_key": {
+          "floor_elements": 7593,
+          "key_bytes": 2074305,
+          "body_bytes": 3226673,
+          "exchanges": 657,
+          "ring_words": 87753
+        },
+        "maximum_ring_opening_payload_bytes": 10321,
+        "allocated": {
+          "floor_elements": 7593,
+          "key_bytes": 2096821,
+          "body_bytes": 3246453,
+          "exchanges": 621,
+          "ring_words": 87753
+        },
+        "exchanges_by_decision": [
+          78,
+          75,
+          78,
+          78,
+          78,
+          78,
+          78,
+          78
+        ],
+        "peak_continuation_exchanges": 78,
+        "continuation_limit": {
+          "limit": 64,
+          "fixed_peak": 61,
+          "binding": [
+            "key_bytes"
+          ],
+          "minimum_key_total": {
+            "floor_elements": 7593,
+            "key_bytes": 2288267,
+            "body_bytes": 3426775,
+            "exchanges": 538,
+            "ring_words": 87753
+          }
+        }
+      },
+      "frontiers": {
+        "material_admission": {
+          "maximum": {
+            "decisions": 8,
+            "status": "quoted",
+            "binding": [],
+            "minimum_key": {
+              "floor_elements": 7593,
+              "key_bytes": 2074305,
+              "body_bytes": 3226673,
+              "exchanges": 657,
+              "ring_words": 87753
+            },
+            "maximum_ring_opening_payload_bytes": 10321,
+            "allocated": {
+              "floor_elements": 7593,
+              "key_bytes": 2096821,
+              "body_bytes": 3246453,
+              "exchanges": 621,
+              "ring_words": 87753
+            },
+            "exchanges_by_decision": [
+              78,
+              75,
+              78,
+              78,
+              78,
+              78,
+              78,
+              78
+            ],
+            "peak_continuation_exchanges": 78,
+            "continuation_limit": {
+              "limit": 64,
+              "fixed_peak": 61,
+              "binding": [
+                "key_bytes"
+              ],
+              "minimum_key_total": {
+                "floor_elements": 7593,
+                "key_bytes": 2288267,
+                "body_bytes": 3426775,
+                "exchanges": 538,
+                "ring_words": 87753
+              }
+            }
+          },
+          "first_above": {
+            "decisions": 9,
+            "status": "refused",
+            "binding": [
+              "key_bytes"
+            ],
+            "minimum_key": {
+              "floor_elements": 8587,
+              "key_bytes": 2337509,
+              "body_bytes": 3642753,
+              "exchanges": 738,
+              "ring_words": 99375
+            },
+            "maximum_ring_opening_payload_bytes": 10321
+          }
+        },
+        "default_continuation": {
+          "maximum": {
+            "decisions": 7,
+            "status": "quoted",
+            "binding": [],
+            "minimum_key": {
+              "floor_elements": 6611,
+              "key_bytes": 1811689,
+              "body_bytes": 2813209,
+              "exchanges": 576,
+              "ring_words": 76279
+            },
+            "maximum_ring_opening_payload_bytes": 10321,
+            "allocated": {
+              "floor_elements": 6611,
+              "key_bytes": 2097103,
+              "body_bytes": 3080191,
+              "exchanges": 434,
+              "ring_words": 76279
+            },
+            "exchanges_by_decision": [
+              67,
+              61,
+              61,
+              61,
+              61,
+              61,
+              62
+            ],
+            "peak_continuation_exchanges": 62,
+            "continuation_limit": {
+              "limit": 64,
+              "fixed_peak": 61,
+              "binding": [],
+              "minimum_key_total": {
+                "floor_elements": 6611,
+                "key_bytes": 1989001,
+                "body_bytes": 2978965,
+                "exchanges": 474,
+                "ring_words": 76279
+              }
+            }
+          },
+          "first_above": {
+            "decisions": 8,
+            "status": "quoted",
+            "binding": [],
+            "minimum_key": {
+              "floor_elements": 7593,
+              "key_bytes": 2074305,
+              "body_bytes": 3226673,
+              "exchanges": 657,
+              "ring_words": 87753
+            },
+            "maximum_ring_opening_payload_bytes": 10321,
+            "allocated": {
+              "floor_elements": 7593,
+              "key_bytes": 2096821,
+              "body_bytes": 3246453,
+              "exchanges": 621,
+              "ring_words": 87753
+            },
+            "exchanges_by_decision": [
+              78,
+              75,
+              78,
+              78,
+              78,
+              78,
+              78,
+              78
+            ],
+            "peak_continuation_exchanges": 78,
+            "continuation_limit": {
+              "limit": 64,
+              "fixed_peak": 61,
+              "binding": [
+                "key_bytes"
+              ],
+              "minimum_key_total": {
+                "floor_elements": 7593,
+                "key_bytes": 2288267,
+                "body_bytes": 3426775,
+                "exchanges": 538,
+                "ring_words": 87753
+              }
+            }
+          }
+        },
+        "minimum_key_continuation": {
+          "maximum": {
+            "decisions": 7,
+            "status": "quoted",
+            "binding": [],
+            "minimum_key": {
+              "floor_elements": 6611,
+              "key_bytes": 1811689,
+              "body_bytes": 2813209,
+              "exchanges": 576,
+              "ring_words": 76279
+            },
+            "maximum_ring_opening_payload_bytes": 10321,
+            "allocated": {
+              "floor_elements": 6611,
+              "key_bytes": 2097103,
+              "body_bytes": 3080191,
+              "exchanges": 434,
+              "ring_words": 76279
+            },
+            "exchanges_by_decision": [
+              67,
+              61,
+              61,
+              61,
+              61,
+              61,
+              62
+            ],
+            "peak_continuation_exchanges": 62,
+            "continuation_limit": {
+              "limit": 64,
+              "fixed_peak": 61,
+              "binding": [],
+              "minimum_key_total": {
+                "floor_elements": 6611,
+                "key_bytes": 1989001,
+                "body_bytes": 2978965,
+                "exchanges": 474,
+                "ring_words": 76279
+              }
+            }
+          },
+          "first_above": {
+            "decisions": 8,
+            "status": "quoted",
+            "binding": [],
+            "minimum_key": {
+              "floor_elements": 7593,
+              "key_bytes": 2074305,
+              "body_bytes": 3226673,
+              "exchanges": 657,
+              "ring_words": 87753
+            },
+            "maximum_ring_opening_payload_bytes": 10321,
+            "allocated": {
+              "floor_elements": 7593,
+              "key_bytes": 2096821,
+              "body_bytes": 3246453,
+              "exchanges": 621,
+              "ring_words": 87753
+            },
+            "exchanges_by_decision": [
+              78,
+              75,
+              78,
+              78,
+              78,
+              78,
+              78,
+              78
+            ],
+            "peak_continuation_exchanges": 78,
+            "continuation_limit": {
+              "limit": 64,
+              "fixed_peak": 61,
+              "binding": [
+                "key_bytes"
+              ],
+              "minimum_key_total": {
+                "floor_elements": 7593,
+                "key_bytes": 2288267,
+                "body_bytes": 3426775,
+                "exchanges": 538,
+                "ring_words": 87753
+              }
+            }
+          }
+        }
+      },
+      "split_selector_sensitivity": [
+        {
+          "decisions": 8,
+          "status": "quoted",
+          "binding": [],
+          "minimum_key": {
+            "floor_elements": 7593,
+            "key_bytes": 1531585,
+            "body_bytes": 2788401,
+            "exchanges": 673,
+            "ring_words": 91849
+          },
+          "maximum_ring_opening_payload_bytes": 10321,
+          "allocated": {
+            "floor_elements": 7593,
+            "key_bytes": 1919121,
+            "body_bytes": 3154265,
+            "exchanges": 510,
+            "ring_words": 91849
+          },
+          "exchanges_by_decision": [
+            69,
+            63,
+            63,
+            63,
+            63,
+            63,
+            63,
+            63
+          ],
+          "peak_continuation_exchanges": 63,
+          "continuation_limit": {
+            "limit": 64,
+            "fixed_peak": 63,
+            "binding": [],
+            "minimum_key_total": {
+              "floor_elements": 7593,
+              "key_bytes": 1797011,
+              "body_bytes": 3036439,
+              "exchanges": 540,
+              "ring_words": 91849
+            }
+          },
+          "estimate": true,
+          "split_selector_levels": 1
+        },
+        {
+          "decisions": 8,
+          "status": "quoted",
+          "binding": [],
+          "minimum_key": {
+            "floor_elements": 7593,
+            "key_bytes": 1260225,
+            "body_bytes": 2569265,
+            "exchanges": 689,
+            "ring_words": 93897
+          },
+          "maximum_ring_opening_payload_bytes": 10321,
+          "allocated": {
+            "floor_elements": 7593,
+            "key_bytes": 1647761,
+            "body_bytes": 2935129,
+            "exchanges": 526,
+            "ring_words": 93897
+          },
+          "exchanges_by_decision": [
+            71,
+            65,
+            65,
+            65,
+            65,
+            65,
+            65,
+            65
+          ],
+          "peak_continuation_exchanges": 65,
+          "continuation_limit": {
+            "limit": 64,
+            "fixed_peak": 65,
+            "binding": [
+              "fixed_exchanges"
+            ]
+          },
+          "estimate": true,
+          "split_selector_levels": 2
+        },
+        {
+          "decisions": 8,
+          "status": "quoted",
+          "binding": [],
+          "minimum_key": {
+            "floor_elements": 7593,
+            "key_bytes": 1124545,
+            "body_bytes": 2459697,
+            "exchanges": 705,
+            "ring_words": 94921
+          },
+          "maximum_ring_opening_payload_bytes": 10321,
+          "allocated": {
+            "floor_elements": 7593,
+            "key_bytes": 1512081,
+            "body_bytes": 2825561,
+            "exchanges": 542,
+            "ring_words": 94921
+          },
+          "exchanges_by_decision": [
+            73,
+            67,
+            67,
+            67,
+            67,
+            67,
+            67,
+            67
+          ],
+          "peak_continuation_exchanges": 67,
+          "continuation_limit": {
+            "limit": 64,
+            "fixed_peak": 67,
+            "binding": [
+              "fixed_exchanges"
+            ]
+          },
+          "estimate": true,
+          "split_selector_levels": 3
+        },
+        {
+          "decisions": 8,
+          "status": "quoted",
+          "binding": [],
+          "minimum_key": {
+            "floor_elements": 7593,
+            "key_bytes": 1056705,
+            "body_bytes": 2404913,
+            "exchanges": 721,
+            "ring_words": 95433
+          },
+          "maximum_ring_opening_payload_bytes": 10321,
+          "allocated": {
+            "floor_elements": 7593,
+            "key_bytes": 1444241,
+            "body_bytes": 2770777,
+            "exchanges": 558,
+            "ring_words": 95433
+          },
+          "exchanges_by_decision": [
+            75,
+            69,
+            69,
+            69,
+            69,
+            69,
+            69,
+            69
+          ],
+          "peak_continuation_exchanges": 69,
+          "continuation_limit": {
+            "limit": 64,
+            "fixed_peak": 69,
+            "binding": [
+              "fixed_exchanges"
+            ]
+          },
+          "estimate": true,
+          "split_selector_levels": 4
+        }
+      ]
+    },
+    {
+      "width": 16,
+      "candidates": 1024,
+      "requested": {
+        "decisions": 4,
+        "status": "quoted",
+        "binding": [],
+        "minimum_key": {
+          "floor_elements": 5785,
+          "key_bytes": 1875241,
+          "body_bytes": 3026209,
+          "exchanges": 341,
+          "ring_words": 89849
+        },
+        "maximum_ring_opening_payload_bytes": 20562,
+        "allocated": {
+          "floor_elements": 5785,
+          "key_bytes": 2056337,
+          "body_bytes": 3197081,
+          "exchanges": 258,
+          "ring_words": 89849
+        },
+        "exchanges_by_decision": [
+          69,
+          63,
+          63,
+          63
+        ],
+        "peak_continuation_exchanges": 63,
+        "continuation_limit": {
+          "limit": 64,
+          "fixed_peak": 63,
+          "binding": [],
+          "minimum_key_total": {
+            "floor_elements": 5785,
+            "key_bytes": 1976827,
+            "body_bytes": 3120991,
+            "exchanges": 284,
+            "ring_words": 89849
+          }
+        }
+      },
+      "frontiers": {
+        "material_admission": {
+          "maximum": {
+            "decisions": 4,
+            "status": "quoted",
+            "binding": [],
+            "minimum_key": {
+              "floor_elements": 5785,
+              "key_bytes": 1875241,
+              "body_bytes": 3026209,
+              "exchanges": 341,
+              "ring_words": 89849
+            },
+            "maximum_ring_opening_payload_bytes": 20562,
+            "allocated": {
+              "floor_elements": 5785,
+              "key_bytes": 2056337,
+              "body_bytes": 3197081,
+              "exchanges": 258,
+              "ring_words": 89849
+            },
+            "exchanges_by_decision": [
+              69,
+              63,
+              63,
+              63
+            ],
+            "peak_continuation_exchanges": 63,
+            "continuation_limit": {
+              "limit": 64,
+              "fixed_peak": 63,
+              "binding": [],
+              "minimum_key_total": {
+                "floor_elements": 5785,
+                "key_bytes": 1976827,
+                "body_bytes": 3120991,
+                "exchanges": 284,
+                "ring_words": 89849
+              }
+            }
+          },
+          "first_above": {
+            "decisions": 5,
+            "status": "refused",
+            "binding": [
+              "key_bytes"
+            ],
+            "minimum_key": {
+              "floor_elements": 7243,
+              "key_bytes": 2344989,
+              "body_bytes": 3788177,
+              "exchanges": 424,
+              "ring_words": 112655
+            },
+            "maximum_ring_opening_payload_bytes": 20562
+          }
+        },
+        "default_continuation": {
+          "maximum": {
+            "decisions": 4,
+            "status": "quoted",
+            "binding": [],
+            "minimum_key": {
+              "floor_elements": 5785,
+              "key_bytes": 1875241,
+              "body_bytes": 3026209,
+              "exchanges": 341,
+              "ring_words": 89849
+            },
+            "maximum_ring_opening_payload_bytes": 20562,
+            "allocated": {
+              "floor_elements": 5785,
+              "key_bytes": 2056337,
+              "body_bytes": 3197081,
+              "exchanges": 258,
+              "ring_words": 89849
+            },
+            "exchanges_by_decision": [
+              69,
+              63,
+              63,
+              63
+            ],
+            "peak_continuation_exchanges": 63,
+            "continuation_limit": {
+              "limit": 64,
+              "fixed_peak": 63,
+              "binding": [],
+              "minimum_key_total": {
+                "floor_elements": 5785,
+                "key_bytes": 1976827,
+                "body_bytes": 3120991,
+                "exchanges": 284,
+                "ring_words": 89849
+              }
+            }
+          },
+          "first_above": {
+            "decisions": 5,
+            "status": "refused",
+            "binding": [
+              "key_bytes"
+            ],
+            "minimum_key": {
+              "floor_elements": 7243,
+              "key_bytes": 2344989,
+              "body_bytes": 3788177,
+              "exchanges": 424,
+              "ring_words": 112655
+            },
+            "maximum_ring_opening_payload_bytes": 20562
+          }
+        },
+        "minimum_key_continuation": {
+          "maximum": {
+            "decisions": 4,
+            "status": "quoted",
+            "binding": [],
+            "minimum_key": {
+              "floor_elements": 5785,
+              "key_bytes": 1875241,
+              "body_bytes": 3026209,
+              "exchanges": 341,
+              "ring_words": 89849
+            },
+            "maximum_ring_opening_payload_bytes": 20562,
+            "allocated": {
+              "floor_elements": 5785,
+              "key_bytes": 2056337,
+              "body_bytes": 3197081,
+              "exchanges": 258,
+              "ring_words": 89849
+            },
+            "exchanges_by_decision": [
+              69,
+              63,
+              63,
+              63
+            ],
+            "peak_continuation_exchanges": 63,
+            "continuation_limit": {
+              "limit": 64,
+              "fixed_peak": 63,
+              "binding": [],
+              "minimum_key_total": {
+                "floor_elements": 5785,
+                "key_bytes": 1976827,
+                "body_bytes": 3120991,
+                "exchanges": 284,
+                "ring_words": 89849
+              }
+            }
+          },
+          "first_above": {
+            "decisions": 5,
+            "status": "refused",
+            "binding": [
+              "key_bytes"
+            ],
+            "minimum_key": {
+              "floor_elements": 7243,
+              "key_bytes": 2344989,
+              "body_bytes": 3788177,
+              "exchanges": 424,
+              "ring_words": 112655
+            },
+            "maximum_ring_opening_payload_bytes": 20562
+          }
+        }
+      }
+    }
+  ]
+}
