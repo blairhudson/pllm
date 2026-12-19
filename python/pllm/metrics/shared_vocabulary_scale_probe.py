@@ -58,12 +58,12 @@ def _aggregate_refusal(plan, graph, decisions, key_bytes_per_selection):
 
 def vocabulary_scale_plan_refusals() -> list[dict]:
     """Check the candidate and signed input boundaries at plan construction."""
-    fixture, _ = vocabulary_fixture(1024, decisions=1, single_opening=True)
+    fixture, _ = vocabulary_fixture(2048, decisions=1, single_opening=True)
     plan = replace(fixture.vocabulary, logit_bound=_BOUND)
     cases = (
         ("candidate_upper_limit", dict(embeddings=np.concatenate((plan.embeddings,) * 2)), "power-of-two"),
         ("non_power_of_two", dict(embeddings=plan.embeddings[:-1]), "power-of-two"),
-        ("legacy_candidate_limit", dict(embeddings=plan.embeddings[::2], single_opening=False), "power-of-two"),
+        ("legacy_candidate_limit", dict(embeddings=plan.embeddings[:512], single_opening=False), "power-of-two"),
         ("signed_difference_limit", dict(logit_bound=_BOUND + 1), "logit differences below"),
     )
     refusals = []
