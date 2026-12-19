@@ -525,7 +525,7 @@ async def run_shared_vocabulary_cycle_probe(
         raise ValueError("width 16 and custom transforms require a full head")
     if (fused_decoder or compact_head or compressed_moves) and not single_opening:
         raise ValueError("fused decoder, compact head, and compressed moves require single opening")
-    integer(candidates, "candidates", minimum=4, maximum=1024 if single_opening else 256)
+    integer(candidates, "candidates", minimum=4, maximum=2048 if single_opening else 256)
     if candidates & (candidates - 1):
         raise ValueError("candidates must be a power of two")
     integer(split_selector_levels, "split_selector_levels", minimum=0, maximum=candidates.bit_length() - 1)

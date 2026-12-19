@@ -86,9 +86,9 @@ def test_single_opening_geometry_and_roster_refusals():
     with pytest.raises(SharedMPCError, match=r"below 2\*\*16"):
         replace(plan, logit_bound=32768)
     assert replace(plan, logit_bound=32767).schedule(_OPERATION)[0][0][2] == 16
-    with pytest.raises(SharedMPCError, match="4–1024"):
-        _plan(2048)
-    for count in (512, 1024):
+    with pytest.raises(SharedMPCError, match="4–2048"):
+        _plan(4096)
+    for count in (512, 1024, 2048):
         large = _plan(count)
         with pytest.raises(SharedMPCError, match="4–256"):
             replace(large, single_opening=False)
@@ -104,7 +104,7 @@ def test_single_opening_geometry_and_roster_refusals():
     ids = (7, 31, 31, 99)
     for invalid_ids, invalid_count in [
         (ids, None), (None, 100), (list(ids), 100), ((7, 31, 99), 100), ((7, 99, 31, 31), 100),
-        ((False, 7, 31, 99), 100), ((-1, 7, 31, 99), 100), (ids, 99), (ids, 1025),
+        ((False, 7, 31, 99), 100), ((-1, 7, 31, 99), 100), (ids, 99), (ids, 2049),
     ]:
         with pytest.raises(SharedMPCError, match="original IDs"):
             replace(compact, original_ids=invalid_ids, original_count=invalid_count)

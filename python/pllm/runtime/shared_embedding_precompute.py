@@ -31,7 +31,7 @@ class _PublicEmbeddingPrecompute:
         scale = attention.scale
         if (not isinstance(embeddings, np.ndarray) or embeddings.dtype != np.int64
                 or embeddings.ndim != 2 or embeddings.shape[1] != norm.weight.size
-                or not (2 <= embeddings.shape[0] <= 256 or embeddings.shape[0] in (512, 1024))
+                or not (2 <= embeddings.shape[0] <= 256 or embeddings.shape[0] in (512, 1024, 2048))
                 or int(embeddings.min()) < -layer.input_bound or int(embeddings.max()) > layer.input_bound
                 or any(type(word) is not int for word in (scale, norm.epsilon, norm.intercept, norm.slope))):
             raise SharedMPCError("public embedding rows do not match the exact first-layer contract")

@@ -17,6 +17,7 @@ from .shared_mpc import SharedMPCError, SharedTensor, ring_opening_payload_bytes
 from .shared_output import TokenShare
 from .shared_party import SharedComputeParty
 from .shared_vocabulary_compare import FastVocabularyInventory, VocabularyComparison
+from .shared_vocabulary_domains import SINGLE_OPENING_VOCABULARY_LIMIT
 from .shared_vocabulary_moves import CompressedVocabularyMoves, VocabularyMoveLayout
 from .shared_vocabulary_winner_moves import WINNER_MOVE_LEVELS, VocabularyWinnerMove
 from .shared_wide import (
@@ -84,7 +85,7 @@ class PrivateVocabularyPlan:
         if type(self.compressed_moves) is not bool:
             raise SharedMPCError("private vocabulary compressed moves must be boolean")
         count, width = rows.shape
-        maximum = 1024 if self.single_opening else 256
+        maximum = SINGLE_OPENING_VOCABULARY_LIMIT if self.single_opening else 256
         if not 4 <= count <= maximum or count & (count - 1) or width < 1:
             raise SharedMPCError(f"private vocabulary needs 4–{maximum} power-of-two candidates and a positive width")
         if (type(self.split_selector_levels) is not int or not 0 <= self.split_selector_levels < count.bit_length()
@@ -125,7 +126,7 @@ class PrivateVocabularyPlan:
         if ids is not None or original_count is not None:
             if (
                 not self.single_opening or type(ids) is not tuple or len(ids) != count
-                or type(original_count) is not int or not 1 <= original_count <= 1024
+                or type(original_count) is not int or not 1 <= original_count <= SINGLE_OPENING_VOCABULARY_LIMIT
                 or any(type(token) is not int or not 0 <= token < original_count for token in ids)
                 or any(left > right for left, right in zip(ids, ids[1:]))
             ):

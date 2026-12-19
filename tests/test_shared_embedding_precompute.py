@@ -7,8 +7,10 @@ import pytest
 
 from pllm.deployment.network import LinkConditions
 from pllm.metrics.shared_embedding_precompute_probe import _fixture
+from pllm.metrics.shared_graph_scale_probe import vocabulary_graph_scale_fixture
 from pllm.metrics.shared_layer_probe import measure_shared_steps
 from pllm.metrics.shared_sustained_probe import sustained_fixture, sustained_oracle
+from pllm.runtime.shared_embedding_precompute import _PublicEmbeddingPrecompute
 from pllm.runtime.shared_mpc import PartyRuntime, ReferenceDealer, SharedMPCError, reconstruct
 from pllm.runtime.shared_norm_probe import norm_oracle
 from pllm.runtime.shared_session import SessionStatus, SharedPeerConnection
@@ -35,6 +37,20 @@ def test_projection_matches_integer_oracle_and_affine_selection():
         for a, b, public in zip(left, right, (embeddings, expected), strict=True):
             np.testing.assert_array_equal(reconstruct(a, b).view(np.int64)[0], public[[bit, 0, 1]])
             assert a.scale == b.scale == layer.attention.scale
+
+
+def test_full_2048_row_projection_matches_oracle_and_rejects_larger_table():
+    plan, _ = vocabulary_graph_scale_fixture(width=16, decisions=2, candidates=2048, single_opening=True)
+    layer = plan.layers[0]
+    embeddings = plan.vocabulary.embeddings
+    table = _PublicEmbeddingPrecompute.compile(embeddings, layer)
+    normalized, _ = norm_oracle(embeddings, layer.before_attention, True)
+    matrix = layer.attention.projection
+    expected = normalized @ matrix.coefficients.T * matrix.row_multipliers // matrix.scale
+    np.testing.assert_array_equal(table.embeddings, embeddings)
+    np.testing.assert_array_equal(table.qkv, expected)
+    with pytest.raises(SharedMPCError, match="public embedding rows"):
+        _PublicEmbeddingPrecompute.compile(np.tile(embeddings, (2, 1)), layer)
 
 
 def test_schedules_omit_only_later_first_layer_pre_norm_and_qkv():

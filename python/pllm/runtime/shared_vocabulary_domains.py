@@ -19,6 +19,7 @@ if TYPE_CHECKING:
     from .shared_vocabulary_feedback import VocabularyFeedbackPlan
 
 
+SINGLE_OPENING_VOCABULARY_LIMIT = 2048
 _SINGLE_OPENING_BITS = tuple(
     bits for bits in range(1, WIDE_ARITHMETIC_BITS + 1)
     if _arithmetic_domain(bits, bits == WIDE_ARITHMETIC_BITS)
@@ -75,8 +76,10 @@ def compile_vocabulary_domains(head_weight: np.ndarray, *, hidden_bound: int) ->
     ):
         raise SharedMPCError("vocabulary difference domains need a complete integer head and positive hidden bound")
     candidates, width = head_weight.shape
-    if not 4 <= candidates <= 1024 or candidates & (candidates - 1):
-        raise SharedMPCError("vocabulary difference domains need 4–1024 power-of-two candidates")
+    if not 4 <= candidates <= SINGLE_OPENING_VOCABULARY_LIMIT or candidates & (candidates - 1):
+        raise SharedMPCError(
+            f"vocabulary difference domains need 4–{SINGLE_OPENING_VOCABULARY_LIMIT} power-of-two candidates"
+        )
     if int(head_weight.min()) < -128 or int(head_weight.max()) > 127:
         raise SharedMPCError("vocabulary difference domains require int8-valued head weights")
     rows = tuple(tuple(map(int, row)) for row in head_weight)

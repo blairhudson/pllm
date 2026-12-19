@@ -97,7 +97,7 @@ def vocabulary_graph_scale_fixture(
     """Reuse the graph scale layers and seeds for serial vocabulary feedback."""
     if type(single_opening) is not bool:
         raise ValueError("single_opening must be boolean")
-    counts = (*VOCABULARIES[1:], 512, 1024) if single_opening else VOCABULARIES[1:]
+    counts = (*VOCABULARIES[1:], 512, 1024, 2048) if single_opening else VOCABULARIES[1:]
     if candidates not in counts:
         raise ValueError(f"choose a serial vocabulary from {counts}")
     integer(decisions, "decisions", minimum=1, maximum=64)
