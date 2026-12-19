@@ -20,6 +20,8 @@ def main() -> None:
     parser.add_argument("--fused-decoder", action="store_true", help="requires --single-opening")
     parser.add_argument("--fold-gates", action="store_true",
                         help="fold certified quadratic gates into their projection; requires --fused-decoder")
+    parser.add_argument("--batch-folded-gates", action="store_true",
+                        help="batch folded gates with equal-scale up projections; requires --fold-gates")
     parser.add_argument("--compact-head", action="store_true", help="requires --single-opening")
     parser.add_argument("--compressed-moves", action="store_true", help="requires --single-opening")
     parser.add_argument("--split-selector-levels", type=int, default=0,
@@ -33,6 +35,8 @@ def main() -> None:
         parser.error("--width 16 requires a full head")
     if args.fold_gates and not args.fused_decoder:
         parser.error("--fold-gates requires --fused-decoder")
+    if args.batch_folded_gates and not args.fold_gates:
+        parser.error("--batch-folded-gates requires --fold-gates")
     if args.split_selector_levels and not args.single_opening:
         parser.error("--split-selector-levels requires --single-opening")
     if (args.fused_decoder or args.compact_head or args.compressed_moves) and not args.single_opening:

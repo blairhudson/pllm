@@ -84,6 +84,19 @@ def linearized_gate_projection(
     return PublicQuantizedMatrix(gate.coefficients, gate.row_multipliers, 2 * gate.scale)
 
 
+def batched_linearized_projection(
+    linearized: PublicQuantizedMatrix, up: PublicQuantizedMatrix, hidden_bound: int,
+) -> PublicQuantizedMatrix:
+    """Align the up numerator to the folded gate's doubled denominator."""
+    if (linearized.scale != 2 * up.scale or linearized.coefficients.shape != up.coefficients.shape
+            or np.any(up.row_multipliers > np.iinfo(np.int64).max // 2)):
+        raise SharedMPCError("incompatible folded gate and up projections")
+    aligned = PublicQuantizedMatrix(up.coefficients, 2 * up.row_multipliers, linearized.scale)
+    matrix = PublicQuantizedMatrix.stack((linearized, aligned))
+    matrix.scaled_bound(hidden_bound)
+    return matrix
+
+
 def _network_gate_plan(
     weights: SharedMLPWeights, shape: tuple[int, ...], *,
     hidden_bound: int, scale: int, prefix: str, method: NetworkGateFusion | None,
@@ -145,7 +158,10 @@ def network_mlp_schedule(
             floors.append((f"{prefix}.{name}.truncate", (*shape[:-1], count * matrix.coefficients.shape[0]),
                            matrix.scale.bit_length() - 1))
 
-    if linearized is not None:
+    # A unit-scale up projection is already local and needs no floor lanes.
+    if linearized is not None and batch_gate_up and weights.up_matrix.scale > 1:
+        projection("gate_up_linearized", batched_linearized_projection(linearized, weights.up_matrix, hidden_bound))
+    elif linearized is not None:
         projection("gate_linearized", linearized)
         projection("up_quantize", weights.up_matrix)
     elif reuse is not None:

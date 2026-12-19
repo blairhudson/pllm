@@ -2,9 +2,9 @@
 
 ## Replenished WAN cycles
 
-All three runs retained every candidate and both decoder layers. Each ran two
+All five runs retained every candidate and both decoder layers. Each ran two
 responses with fresh inventory, including replacement after the last response.
-All 80 decisions matched the original integer oracle for token, embedding and
+All 144 decisions matched the original integer oracle for token, embedding and
 resident KV. The simulator enforced 100 Mbps down and 40 Mbps up per party
 with 30 ms RTT. The dealer was trusted and local, delivery and peer traffic
 used paced TCP, and client shares stayed in process. The original, unfused
@@ -14,6 +14,8 @@ graph supplied the oracle only.
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | [256 × 16](split256.json) | 2 | 2,096,425 | 51 + 20 = 71 | 0.680 | 0.621 | 18,653,216 |
 | [256 × 16, compressed moves + gate folding](combined256.json) | 2 | 2,096,151 | 50 + 21 = 71 | 0.664 | 0.613 | 15,578,076 |
+| [256 × 16, batched folded gate](batched256.json) | 2 | 2,095,875 | 49 + 20 = 69 | 0.717 | 0.654 | 18,650,688 |
+| [256 × 16, batched folded gate](batched-three256.json) | 3 | 2,095,285 | 48 + 22 = 70 | 0.732 | 0.665 | 18,757,616 |
 | [512 × 8](split512.json) | 1 | 1,919,121 | 43 + 20 = 63 | 0.752 | 0.644 | 16,019,088 |
 
 At 256 × 16, [narrowing comparison domains](../vocabulary-domains/) alone
@@ -27,8 +29,17 @@ The [isolated selector](moves.json) reduced move material from 49,104 to
 That experiment measures shaped peer traffic only, excluding handshake and
 delivery. In the integrated run, folding the second layer's gate and
 compressing moves together cut TCP bytes 16.5% but left the peak unchanged.
-Neither 256-way arm reached 0.75 TPS even with stock ready. At 512 × 8 the
+No 256-way arm reached 0.75 TPS even with stock ready. At 512 × 8 the
 round and key targets passed, but refill brought throughput below target.
+
+Batching the second layer's folded gate with its up projection uses one
+signed floor for both sets of rows. Doubling the up numerator preserves
+its original floor under the folded gate's doubled denominator. These two
+runs used ordinary record moves. With two split levels the peak fell from
+71 to 69 exchanges. A third split level freed 135,680 selector key bytes
+per party for decoder scheduling, meeting the 48-exchange decoder target.
+It added two selector exchanges per decision, raising the peak to 70 even
+as total exchanges per response fell from 1,083 to 1,080.
 
 With the native arithmetic extension installed, run:
 
@@ -40,6 +51,11 @@ cycle=examples/benchmarks/client_light_vocabulary_cycle.py
   --native-threads 4 --candidates 256 --decisions 16 --split-selector-levels 2
 .venv/bin/python "$cycle" --width 16 --single-opening --fused-decoder --transformed-only \
   --native-threads 4 --candidates 256 --decisions 16 --split-selector-levels 2 --compressed-moves --fold-gates
+for levels in 2 3; do
+  .venv/bin/python "$cycle" --width 16 --single-opening --fused-decoder --transformed-only \
+    --native-threads 4 --candidates 256 --decisions 16 --split-selector-levels "$levels" \
+    --fold-gates --batch-folded-gates
+done
 .venv/bin/python "$cycle" --width 16 --single-opening --fused-decoder --transformed-only \
   --native-threads 4 --candidates 512 --decisions 8 --split-selector-levels 1
 ```
@@ -84,6 +100,7 @@ feasibility quote.
 
 ## Packed split-byte selector sensitivity
 
+These quotes use the fused decoder without gate folding or batching.
 Each selected tournament level replaces a single arithmetic opening per
 comparison with three split-byte exchanges. This model charges 147 key bytes
 and 75 array/triple bytes per comparison lane; the remaining levels keep

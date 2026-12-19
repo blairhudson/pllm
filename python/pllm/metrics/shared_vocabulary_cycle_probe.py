@@ -327,7 +327,8 @@ def _check_cycle_parity(arms):
 async def run_shared_vocabulary_cycle_probe(
     *, cycles=2, decisions=3, rtt_ms=30, native_threads=0, candidates=256, width=4,
     single_opening=False, fused_decoder=False, compact_head=False, compressed_moves=False,
-    split_selector_levels=0, fold_gates=False, transformed_only=False, transform: VocabularyPlanTransform | None = None,
+    split_selector_levels=0, fold_gates=False, batch_folded_gates=False, transformed_only=False,
+    transform: VocabularyPlanTransform | None = None,
 ) -> dict:
     """Measure exact replenished feedback.
 
@@ -344,8 +345,11 @@ async def run_shared_vocabulary_cycle_probe(
     if type(width) is not int or width not in (4, 16):
         raise ValueError("vocabulary cycle width must be 4 or 16")
     if any(type(mode) is not bool
-           for mode in (single_opening, fused_decoder, compact_head, compressed_moves, fold_gates, transformed_only)):
+           for mode in (single_opening, fused_decoder, compact_head, compressed_moves, fold_gates,
+                        batch_folded_gates, transformed_only)):
         raise ValueError("vocabulary cycle modes must be boolean")
+    if batch_folded_gates and not fold_gates:
+        raise ValueError("batching folded gates requires gate folding")
     if fold_gates and not fused_decoder:
         raise ValueError("gate folding requires a fused decoder")
     if width == 16 and not single_opening:
@@ -389,7 +393,7 @@ async def run_shared_vocabulary_cycle_probe(
     if fold_gates:
         from pllm.runtime.shared_vocabulary_width import width_vocabulary_plan
 
-        plan = width_vocabulary_plan(plan)
+        plan = width_vocabulary_plan(plan, batch_folded_gates=batch_folded_gates)
     if transform is not None:
         plan = transform(plan)
         _validate_full_head_transform(baseline, plan)
@@ -408,6 +412,9 @@ async def run_shared_vocabulary_cycle_probe(
             arm.update(arm=name, compressed_moves=variant.vocabulary.compressed_moves)
             arm["folded_gate_layers"] = [
                 i for i, layer in enumerate(variant.layers) if layer.gate_fusion == "linearized_projection"
+            ]
+            arm["batched_folded_gate_layers"] = [
+                i for i in arm["folded_gate_layers"] if variant.layers[i].batch_gate_up
             ]
             arms.append(arm)
     _check_cycle_parity(arms)

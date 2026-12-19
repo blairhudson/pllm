@@ -11,7 +11,7 @@ from .shared_dpf import DpfReferenceError, pack_bit_shares, unpack_bit_shares
 from .shared_dpf_native import prepare_point_keys
 from .shared_indexed import IndexedLookup, IndexedPartyInventory
 from .shared_score_fusion import ScoreFusionInventory, ScoreFusionParty
-from .shared_mlp import NetworkGateFusion, SharedMLPWeights, _network_gate_plan
+from .shared_mlp import NetworkGateFusion, SharedMLPWeights, _network_gate_plan, batched_linearized_projection
 from .shared_mpc import (
     BeaverTripleShare,
     ExactSessionAdmission,
@@ -840,7 +840,7 @@ class NetworkSharedMLP:
         linearized: PublicQuantizedMatrix | None = None,
     ) -> SharedTensor:
         scale, hidden_bound = hidden.scale, bounds.hidden
-        if linearized is not None:
+        if linearized is not None and (not batch_gate_up or self.weights.up_matrix.scale == 1):
             activation, _ = await self.party.quantized_linear(
                 hidden, linearized, f"{self.prefix}.gate_linearized", signed_bound=hidden_bound,
             )
@@ -866,17 +866,24 @@ class NetworkSharedMLP:
                 up = SharedTensor(result.session_id, f"{self.prefix}.up", result.party,
                                   np.ascontiguousarray(columns[..., 1][..., np.argsort(reuse.up_lanes)]), result.scale)
         elif batch_gate_up:
-            matrix = PublicQuantizedMatrix.stack((self.weights.gate_matrix, self.weights.up_matrix))
+            if linearized is None:
+                matrix = PublicQuantizedMatrix.stack((self.weights.gate_matrix, self.weights.up_matrix))
+                name, expected = "gate_up_quantize", max(bounds.gate, bounds.up)
+            else:
+                matrix = batched_linearized_projection(linearized, self.weights.up_matrix, hidden_bound)
+                name, expected = "gate_up_linearized", max(linearized.output_bound(hidden_bound), bounds.up)
             combined, bound = await self.party.quantized_linear(
-                hidden, matrix, f"{self.prefix}.gate_up_quantize", signed_bound=hidden_bound,
+                hidden, matrix, f"{self.prefix}.{name}", signed_bound=hidden_bound,
             )
-            if bound != max(bounds.gate, bounds.up):
+            if bound != expected:
                 raise SharedMPCError("batched shared MLP quantization bound mismatch")
             gate, up = (
                 SharedTensor(combined.session_id, f"{self.prefix}.{name}", combined.party,
                              np.ascontiguousarray(values), combined.scale)
                 for name, values in zip(("gate", "up"), np.split(combined.values, 2, axis=-1), strict=True)
             )
+            if linearized is not None:
+                activation = gate
         else:
             gate, gate_bound = await self.party.quantized_linear(
                 hidden, self.weights.gate_matrix, f"{self.prefix}.gate_quantize",
