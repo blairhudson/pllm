@@ -15,8 +15,10 @@ from .shared_score_selectors import (
     _bits,
     _gate_opening_chunks,
     _issue_boolean_triples,
+    _pack,
     _unpack,
 )
+from .shared_seeded_boolean import SeededBooleanMaterial
 
 
 @dataclass(frozen=True, slots=True)
@@ -32,10 +34,11 @@ class CarryScoreSelectors:
     bits: int
     low_bits: int
     thresholds: tuple[int, ...]
+    seeded: bool = field(default=False, kw_only=True)
     gate_counts: tuple[int, ...] = field(init=False)
 
     def __post_init__(self) -> None:
-        if not 1 <= self.low_bits < self.bits or not self.thresholds:
+        if not 1 <= self.low_bits < self.bits or not self.thresholds or type(self.seeded) is not bool:
             raise SharedMPCError("score carry comparator has invalid geometry")
         divisor = 1 << self.low_bits
         residue = self.thresholds[0] % divisor
@@ -52,13 +55,24 @@ class CarryScoreSelectors:
     def _triple_bits(self, lanes: int) -> int:
         return 3 * lanes * sum(self.gate_counts)
 
+    def seeded_material(self, lanes: int) -> SeededBooleanMaterial | None:
+        if self.seeded:
+            return SeededBooleanMaterial(lanes * sum(self.gate_counts), lanes * len(self.thresholds))
+        return None
+
     def key_bytes(self, lanes: int) -> int:
+        material = self.seeded_material(lanes)
+        if material is not None:
+            return material.encoded_bytes
         return (self._triple_bits(lanes) + 7) // 8 + score_conversion_bytes(lanes, len(self.thresholds))
 
     def opening_chunks(self, lanes: int, max_bits: int) -> tuple[tuple[int, ...], ...]:
         return _gate_opening_chunks(self.gate_counts, lanes, max_bits)
 
     def issue(self, lanes: int) -> tuple[bytes, bytes]:
+        material = self.seeded_material(lanes)
+        if material is not None:
+            return material.issue()
         left, right = _issue_boolean_triples(lanes * sum(self.gate_counts))
         conversion = issue_score_conversion(lanes, len(self.thresholds))
         return left + conversion[0], right + conversion[1]
@@ -70,9 +84,14 @@ class CarryScoreSelectors:
         lanes = raw.size
         if len(body) != self.key_bytes(lanes):
             raise SharedMPCError("score carry body differs from its input shape")
-        triple_bits = self._triple_bits(lanes)
-        end = (triple_bits + 7) // 8
-        triples = _unpack(body[:end], triple_bits).reshape(3, lanes, sum(self.gate_counts))
+        material = self.seeded_material(lanes)
+        if material is None:
+            triple_bits = self._triple_bits(lanes)
+            end = (triple_bits + 7) // 8
+            triples = _unpack(body[:end], triple_bits)
+        else:
+            triples, xor, ring = material.expand(body, party)
+        triples = triples.reshape(3, lanes, sum(self.gate_counts))
         batch = _ScoreBooleanBatch(triples, party, self.opening_chunks(lanes, max_opening_bits), exchange)
 
         values = raw.reshape(lanes, 1)
@@ -106,4 +125,6 @@ class CarryScoreSelectors:
         )
         batch.finish()
         selectors = carry ^ local[..., -1] ^ np.uint8(party == 0)
+        if material is not None:
+            return _pack(selectors.ravel() ^ xor), ring.reshape(selectors.shape)
         return score_conversion_input(body[end:], selectors)

@@ -53,7 +53,9 @@ _MAX_BODY = 8 << 20
 _MAX_HMAC_PER_ROLE = 8_000_000
 _MASK_DTYPE = np.dtype(np.uint16)
 _CARRY_ENCODING = "boolean_carry_selectors"
-_BOOLEAN_ENCODINGS = ("boolean_selectors", "boolean_paired_selectors", _CARRY_ENCODING)
+_SEEDED_CARRY_ENCODING = "boolean_seeded_carry_selectors"
+_CARRY_ENCODINGS = (_CARRY_ENCODING, _SEEDED_CARRY_ENCODING)
+_BOOLEAN_ENCODINGS = ("boolean_selectors", "boolean_paired_selectors", *_CARRY_ENCODINGS)
 
 
 def _digest(value: object) -> str:
@@ -186,10 +188,13 @@ class ScoreFloorFusion:
             if not 1 <= output_bits <= 64 or self.conversion_bits > _MAX_OPENINGS:
                 raise SharedMPCError("Boolean score fusion exceeds the domain or bit-conversion limit")
             low_bits = min(scale.bit_length() - 1, bits - 1)
-            if self.encoding == _CARRY_ENCODING:
+            if self.encoding in _CARRY_ENCODINGS:
                 # raw - (offset - bound) lies strictly inside the signed
                 # domain of bits + 1 for every admitted raw and threshold.
-                boolean = CarryScoreSelectors(bits, low_bits, tuple(offset - bound for offset, _ in changes))
+                boolean = CarryScoreSelectors(
+                    bits, low_bits, tuple(offset - bound for offset, _ in changes),
+                    seeded=self.encoding == _SEEDED_CARRY_ENCODING,
+                )
             else:
                 boolean = BooleanScoreSelectors(
                     bits, low_bits, tuple(threshold for threshold, _ in changes),
@@ -205,6 +210,8 @@ class ScoreFloorFusion:
             identity.extend(["pllm.score-floor-packed-point.v1", self._output_bits, flips])
         if isinstance(boolean, CarryScoreSelectors):
             identity.extend(["pllm.score-floor-carry-selectors.v1", boolean.low_bits, boolean.gate_counts])
+            if boolean.seeded:
+                identity.append("pllm.seeded-boolean-material.v1")
         elif boolean is not None:
             identity.extend(["pllm.score-floor-boolean-selectors.v1", boolean.low_bits, boolean.gate_counts])
             if boolean.paired_high:
@@ -222,7 +229,7 @@ class ScoreFloorFusion:
     @property
     def opened_elements(self) -> int:
         """Ring openings; Boolean gates and daBit conversions use packed bits."""
-        return 0 if self.encoding == _CARRY_ENCODING else self.elements
+        return 0 if self.encoding in _CARRY_ENCODINGS else self.elements
 
     @property
     def shift_shape(self) -> tuple[int, ...]:
@@ -235,7 +242,7 @@ class ScoreFloorFusion:
     @property
     def frame_operations(self) -> tuple[str, ...]:
         if self.conversion_bits:
-            extra = len(self._and_chunks) - int(self.encoding == _CARRY_ENCODING)
+            extra = len(self._and_chunks) - int(self.encoding in _CARRY_ENCODINGS)
             return (self.operation_id, *(f"{self.operation_id}.and{i}" for i in range(extra)),
                      self.operation_id + ".bit")
         return (self.operation_id,)
@@ -282,6 +289,18 @@ class ScoreFloorFusion:
     @property
     def body_bytes(self) -> int:
         return self.key_bytes + self.shift_bytes
+
+    @property
+    def seeded_expanded_bytes(self) -> int:
+        """Transient decoded material bytes, beyond the retained seeded body."""
+        material = self._boolean.seeded_material(self.elements) if isinstance(self._boolean, CarryScoreSelectors) else None
+        return material.expanded_bytes if material is not None else 0
+
+    @property
+    def seeded_expansion_bytes(self) -> int:
+        """Bound the SHAKE output per role at this one-use score slot."""
+        material = self._boolean.seeded_material(self.elements) if isinstance(self._boolean, CarryScoreSelectors) else None
+        return material.stream_bytes if material is not None else 0
 
     @property
     def issue_hmacs(self) -> int:
