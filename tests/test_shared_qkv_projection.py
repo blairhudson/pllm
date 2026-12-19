@@ -109,6 +109,47 @@ def test_certified_candidate_values_match_independent_arbitrary_histories():
                     assert all(actual == word for actual, word in zip(qkv, certified, strict=True) if word is not None)
 
 
+def test_layer_tables_require_both_visible_lengths_and_both_private_choices():
+    stock, prompt = _mixed_plan(64, compact=True)
+    plan = replace(stock, precompute_layer=True)
+    first, second = plan.feedback.layers
+    embeddings = plan.feedback.embeddings
+    # At ten the candidate outputs are fixed but the shorter common row
+    # remains unresolved. Its attention must still run.
+    assert all(table is None for table in plan._layer_tables[:5])
+    assert all(table is not None for table in plan._layer_tables[5:])
+    assert quote_binary_graph_scale(plan)["minimum_key"]["total"]["floor_elements"] == 11_433
+    with pytest.raises(SharedMPCError, match="layer precomputation"):
+        replace(plan, aggregate_equal_scores=False)
+    rng = np.random.default_rng(147)
+    for stop in (12, 24, 64):
+        table = plan._layer_table(stop - 2)
+        for length in (stop - 1, stop):
+            for choice in (0, 1):
+                for initial in (prompt, np.full_like(prompt, first.input_bound), np.full_like(prompt, -first.input_bound)):
+                    history = rng.integers(0, 2, size=length - 2)
+                    rows = np.concatenate((initial, embeddings[None, [*history, choice]]), axis=1)
+                    hidden, _, _ = _oracle(first, rows, check_decode=False)
+                    np.testing.assert_array_equal(hidden[0, -1], table.embeddings[choice])
+                    normalized, _ = norm_oracle(hidden[0], second.before_attention, True)
+                    matrix = second.attention.projection
+                    qkv = normalized[-1] @ matrix.coefficients.T * matrix.row_multipliers // matrix.scale
+                    np.testing.assert_array_equal(qkv, table.qkv[choice])
+
+
+@pytest.mark.asyncio
+async def test_precomputed_layer_preserves_full_kv_across_exact_to_table_transition():
+    stock, prompt = _mixed_plan(14, compact=False)
+    plan = replace(_compact_qkv(stock), precompute_layer=True)
+    reference = sustained_oracle(stock, prompt)
+    result = await _measure_cycles(LinkConditions(), plan, prompt, reference, "global_floor_target", 0, 1)
+    assert result["status"] == "measured"
+    execution = result["cycles"][0]["execution"]
+    assert execution["steps"][-1]["kv_words"] == sum(tensor.size for tensor in reference[-1][1])
+    assert execution["depleted_entries_by_party"] == [0, 0]
+    assert execution["peers_closed"]
+
+
 @pytest.mark.asyncio
 async def test_compact_prefix_executes_and_retires_with_exact_token_and_kv_parity():
     stock, prompt = _mixed_plan(6, compact=False)

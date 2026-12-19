@@ -405,7 +405,7 @@ async def run_shared_cycle_probe(
     compact_lookups: bool = False, fuse_norm_tail: bool = False,
     precompute_embeddings: bool = False, aggregate_equal_scores: bool = False,
     prune_certified_qk: bool = False, indexed_probability: bool = False, score_encoding: str = "interval",
-    compact_qkv: bool = False,
+    compact_qkv: bool = False, precompute_layer: bool = False,
     norm_lookup: RMSNormLookupMethod | None = None, gate_fusion: NetworkGateFusion | None = None,
 ) -> dict:
     """Run matched arms with repeated execute → retire → refill barriers."""
@@ -417,7 +417,7 @@ async def run_shared_cycle_probe(
         raise ValueError("choose unique supported shared cycle methods")
     if any(type(flag) is not bool for flag in (
         reuse_attention, native_arithmetic, native_score, compact_lookups, fuse_norm_tail, precompute_embeddings,
-        aggregate_equal_scores, prune_certified_qk, indexed_probability, compact_qkv,
+        aggregate_equal_scores, prune_certified_qk, indexed_probability, compact_qkv, precompute_layer,
     )):
         raise ValueError("shared cycle feature flags must be Boolean")
     if compact_lookups and any(_METHODS[m].score != "fusion" for m in methods):
@@ -470,7 +470,7 @@ async def run_shared_cycle_probe(
             plan = replace(
                 plan, feedback=replace(plan.feedback, layers=layers), compact_lookups=compact_lookups,
                 precompute_embeddings=precompute_embeddings, aggregate_equal_scores=aggregate_equal_scores,
-                prune_certified_qk=prune_certified_qk,
+                prune_certified_qk=prune_certified_qk, precompute_layer=precompute_layer,
             )
             arms.append(await _measure_cycles(link, plan, prompt, expected, method, native_threads, cycles))
     issued_sessions = [
@@ -488,6 +488,7 @@ async def run_shared_cycle_probe(
         precompute_embeddings=precompute_embeddings, aggregate_equal_scores=aggregate_equal_scores,
         prune_certified_qk=prune_certified_qk, indexed_probability=indexed_probability, score_encoding=score_encoding,
         norm_lookup=norm_lookup, gate_fusion=gate_fusion, compact_qkv=compact_qkv,
+        precompute_layer=precompute_layer,
         scope="generated two-layer width-four binary feedback; dealer and peer paced TCP",
         reuse_attention=reuse_attention, arms=arms,
     )

@@ -154,9 +154,7 @@ class NetworkSharedPrefixAttention:
         finally:
             self._busy = False
 
-    async def _attend_projected(
-        self, projected: SharedTensor, position: int, hidden_bound: int, bound: int,
-    ) -> SharedTensor:
+    def _split_projected(self, projected: SharedTensor, position: int):
         plan, base = self.plan, f"{self.prefix}.{position + 2}"
         query_end = plan.query_heads * plan.width
         key_end = query_end + plan.kv_heads * plan.width
@@ -168,6 +166,26 @@ class NetworkSharedPrefixAttention:
         query = split(f"{base}.query", 0, query_end, plan.query_heads)
         key = split("kv.key", query_end, key_end, plan.kv_heads)
         value = split("kv.value", key_end, projected.shape[-1], plan.kv_heads)
+        return query, key, value
+
+    def _stage_precomputed_kv(self, projected: SharedTensor, *, position: int, hidden_bound: int) -> None:
+        """Preserve full candidate KV when certified row outputs replace this attention step."""
+        self.check_position(position)
+        self.party.runtime._check(projected)
+        matrix = self.plan.projection
+        if (not position or self._cache is None or projected.scale != self.plan.scale
+                or projected.shape != (*PREFIX_ROWS, matrix.coefficients.shape[0])):
+            raise SharedMPCError("precomputed KV requires matching resident prefix rows")
+        _, key, value = self._split_projected(projected, position)
+        self._kv_bound = max(self._kv_bound, matrix.output_bound(hidden_bound))
+        self._kv_hidden_bound = max(self._kv_hidden_bound, hidden_bound)
+        self._pending = key, value
+
+    async def _attend_projected(
+        self, projected: SharedTensor, position: int, hidden_bound: int, bound: int,
+    ) -> SharedTensor:
+        plan, base = self.plan, f"{self.prefix}.{position + 2}"
+        query, key, value = self._split_projected(projected, position)
 
         def expand(tensor, history=None):
             # Each branch reads [common, candidate]; both get fresh attention material.

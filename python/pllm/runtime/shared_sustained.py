@@ -22,7 +22,7 @@ from .shared_mpc import SharedMPCError, SharedTensor
 from .shared_party import SharedComputeParty
 from .shared_periodic import _certify_periodic_feedback, _PeriodicLayer, _require_repeated
 from .shared_prefix import NetworkSharedPrefixAttention, PREFIX_ROWS
-from .shared_qkv_bounds import certify_candidate_qkv
+from .shared_qkv_bounds import certify_feedback_rows
 from .shared_qkv_projection import CandidateQKV
 from .shared_score_fusion import ScoreFloorFusion
 from .shared_session import SessionStatus
@@ -40,6 +40,8 @@ class SustainedFeedbackPlan:
     aggregate_equal_scores: bool = False
     prune_certified_qk: bool = False
     lane_repeats: int = 1
+    precompute_layer: bool = False
+    _layer_tables: tuple[_PublicEmbeddingPrecompute | None, ...] = field(init=False, default=(), repr=False)
     _embedding_precompute: _PublicEmbeddingPrecompute | None = field(init=False, default=None, repr=False)
     _candidate_qkv: tuple[CandidateQKV | None, ...] = field(init=False, default=(), repr=False)
     _periodic_layers: tuple[_PeriodicLayer, ...] = field(init=False, default=(), repr=False)
@@ -70,10 +72,13 @@ class SustainedFeedbackPlan:
             object.__setattr__(self, "feedback", feedback)
             object.__setattr__(self, "_periodic_layers", periodic)
         project_candidates = (
-            self.precompute_embeddings and self.aggregate_equal_scores and self.decisions > self.step_width
+            self.precompute_embeddings and self.aggregate_equal_scores
             and len(self.feedback.layers) >= 2 and self.feedback.layers[1].attention.compact_qkv
             and self.feedback.layers[0].attention.probability_method == "floor"
         )
+        if type(self.precompute_layer) is not bool or (self.precompute_layer and not project_candidates):
+            raise SharedMPCError("layer precomputation requires compact candidate QKV and grouped embedding scores")
+        project_candidates = project_candidates and self.decisions > self.step_width
         if project_candidates and self.lane_repeats == 1:
             # Freeze the same public matrices and norm vectors that the certificate evaluates.
             feedback, _ = _certify_periodic_feedback(self.feedback, 1)
@@ -85,9 +90,14 @@ class SustainedFeedbackPlan:
                 scores = _PublicFeedbackScores.certify(self.feedback, aggregate_equal_scores=True)
                 if scores is not None:
                     first, second = self.feedback.layers[:2]
-                    object.__setattr__(self, "_candidate_qkv", certify_candidate_qkv(
-                        first, second, self.decisions, projected, scores,
-                    ))
+                    certificates, tables = certify_feedback_rows(
+                        first, second, self.decisions, projected, scores, precompute_layer=self.precompute_layer,
+                    )
+                    object.__setattr__(self, "_candidate_qkv", certificates)
+                    object.__setattr__(self, "_layer_tables", tables)
+
+    def _layer_table(self, start: int) -> _PublicEmbeddingPrecompute | None:
+        return self._layer_tables[start // 2] if self._layer_tables else None
 
     @property
     def step_width(self) -> int:
@@ -117,6 +127,9 @@ class SustainedFeedbackPlan:
             # The first commit admits the public table before its output bit
             # can be used for the first specialized step.
             return f"commit.{stop}.embedding.{precomputed.fingerprint}"
+        table = self._layer_table(stop - self.step_width)
+        if table is not None:
+            return f"commit.{stop}.layer.{table.fingerprint}"
         return f"commit.{stop}"
 
     def schedule(self, *, lookup_stages: list | None = None):
@@ -129,9 +142,12 @@ class SustainedFeedbackPlan:
             stop = start + self.step_width
             floors, products = [], {}
             lookups = [] if lookup_stages is not None else None
+            table = self._layer_table(start)
             for index, layer in enumerate(self.feedback.layers):
+                if index == 0 and table is not None:
+                    continue
                 first_lookup = len(lookups) if lookups is not None else 0
-                preprojected = index == 0 and start > 0 and self._embedding_precompute is not None
+                preprojected = index == int(table is not None) and start > 0 and self._embedding_precompute is not None
                 shifts, pairs = layer.schedule(
                     f"layer{index}", start, stop, batch=self.step_width, shared_prefix=self.lookahead,
                     lookups=lookups, preprojected_qkv=preprojected, compact_reciprocal=self.compact_lookups,
@@ -239,6 +255,7 @@ class NetworkSustainedFeedback:
             if self.position == self.plan.decisions:
                 raise SharedMPCError("sustained feedback schedule is exhausted")
             projected = None
+            first_layer = 0
             if self.position == 0:
                 if (prompt is None or prompt.shape != (1, 1, self.plan.prompt_width)
                         or prompt.scale != feedback.layers[0].attention.scale):
@@ -254,11 +271,19 @@ class NetworkSustainedFeedback:
                     hidden = _feedback_embedding(self.party, feedback, token)
                 else:
                     hidden, projected = precomputed.share_rows(self.party.runtime, token)
+                    table = self.plan._layer_table(self.position)
+                    if table is not None:
+                        first = self._layers[0]
+                        first.attention._stage_precomputed_kv(
+                            projected, position=self.position, hidden_bound=first.plan.bounds[0],
+                        )
+                        hidden, projected = table.share_rows(self.party.runtime, token)
+                        first_layer = 1
             stop = self.position + self.plan.step_width
             if self.plan.lookahead and projected is None:
                 rows = np.concatenate((hidden.values, _public_candidates(self.party, feedback)[None]), axis=1)
                 hidden = _feedback_share(self.party, "branches", rows, hidden.scale)
-            for index, layer in enumerate(self._layers):
+            for index, layer in enumerate(self._layers[first_layer:]):
                 if index == 0 and projected is not None:
                     hidden = await layer._run(hidden, position=self.position, preprojected_qkv=projected)
                 else:

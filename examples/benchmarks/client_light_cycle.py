@@ -22,6 +22,7 @@ def main() -> None:
     parser.add_argument("--aggregate-equal-scores", action="store_true")
     parser.add_argument("--prune-certified-qk", action="store_true")
     parser.add_argument("--compact-qkv", action="store_true")
+    parser.add_argument("--precompute-layer", action="store_true")
     parser.add_argument("--indexed-probability", action="store_true")
     parser.add_argument("--score-encoding", choices=SCORE_FUSION_ENCODINGS, default="interval")
     parser.add_argument("--norm-lookup", choices=(
