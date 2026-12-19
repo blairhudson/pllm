@@ -9,6 +9,7 @@ from dataclasses import asdict, dataclass, field, replace
 import numpy as np
 
 from .shared_embedding_precompute import _PublicEmbeddingPrecompute
+from .shared_indexed import IndexedLookup, IndexedLookupSchedule
 from .shared_layer import NetworkSharedLayer, SharedLayerPlan
 from .shared_mpc import SharedMPCError, SharedTensor
 from .shared_output import SharedOutputHeadParty, TokenShare
@@ -87,22 +88,45 @@ class VocabularyFeedbackPlan:
             sort_keys=True, separators=(",", ":"), default=np.ndarray.tolist,
         )
 
-    def schedule(self):
+    def graph_fingerprint(self) -> str:
+        """Commit the decoder and any typed lookup slots used by its layers."""
+        digest, _ = self._graph_binding()
+        return digest
+
+    def _graph_binding(self) -> tuple[str, IndexedLookupSchedule | None]:
+        digest = hashlib.sha256(self.graph().encode()).hexdigest()
+        lookups = []
+        self.schedule(lookups=lookups)
+        if any(lookups):
+            schedule = IndexedLookupSchedule(digest, tuple(lookups))
+            return schedule.graph_digest, schedule
+        return digest, None
+
+    def schedule(self, *, lookups: list[tuple[IndexedLookup, ...]] | None = None):
+        """Return floor and multiplication stages; optionally append typed lookup stages."""
         stages = []
+        lookup_stages = []
         for start in range(self.decisions):
             stop = start + 1
             floors, products = [], {}
+            layer_lookups: list[IndexedLookup] = []
             for index, layer in enumerate(self.layers):
                 shifts, pairs = layer.schedule(
                     f"layer{index}", start, stop,
                     preprojected_qkv=bool(index == 0 and start and self._continued_selection is not None),
+                    lookups=layer_lookups,
                 )
                 floors.extend(shifts)
                 products.update(pairs)
+            if any(not isinstance(slot, IndexedLookup) for slot in layer_lookups):
+                raise SharedMPCError("serial vocabulary feedback requires indexed layer lookups")
             shifts, pairs = self._selector(stop).schedule(f"vocabulary.{stop}")
             floors.extend(shifts)
             products.update(pairs)
             stages.append((floors, products))
+            lookup_stages.append(tuple(layer_lookups))
+        if lookups is not None:
+            lookups.extend(lookup_stages)
         return stages
 
     def comparison_schedule(self) -> list[tuple[VocabularyComparison, ...]]:
@@ -123,15 +147,22 @@ class NetworkVocabularyFeedback:
         self._busy = self._retired = False
         peer = party.peer
         try:
-            if hashlib.sha256(plan.graph().encode()).hexdigest() != peer.state.commitment.graph_fingerprint:
+            digest, lookup_schedule = plan._graph_binding()
+            if digest != peer.state.commitment.graph_fingerprint:
                 raise SharedMPCError("vocabulary feedback graph differs from peer commitment")
-            if plan.vocabulary.algorithm == "radix_fss":
+            if lookup_schedule is not None:
+                for stage in lookup_schedule.stages:
+                    for slot in stage:
+                        party.check_indexed_lookup(slot)
+            if plan.vocabulary.algorithm == "radix_fss" and not plan.vocabulary.single_opening:
                 source = party.preprocessing
                 if not isinstance(source, FastVocabularyInventory):
                     raise SharedMPCError("vocabulary feedback lacks admitted radix FSS comparisons")
                 source.check_comparisons(party, tuple(slot for stage in plan.comparison_schedule() for slot in stage))
             for stop in range(1, plan.decisions + 1):
-                plan._selector(stop).check_move_budget(
+                selector = plan._selector(stop)
+                selector.check_single_opening(party, f"vocabulary.{stop}")
+                selector.check_move_budget(
                     f"vocabulary.{stop}", session_id=party.runtime.session_id,
                     max_opening_elements=party.max_opening_elements, max_payload_bytes=peer.max_payload_bytes,
                 )

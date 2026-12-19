@@ -184,7 +184,8 @@ class _PreparedSharedSteps:
 def prepare_shared_steps(graph, schedules, truncation, prepare, *,
                          native_threads=0, packet_format: CompactPrepFormat | None = None):
     """Issue fresh material and input shares offline; caller must execute or cancel."""
-    wide = truncation in ("split_byte", "budgeted", "compact", "adaptive")
+    packed_wide = truncation == "packed_wide"
+    wide = packed_wide or truncation in ("split_byte", "budgeted", "compact", "adaptive")
     if wide and packet_format is not None:
         raise SharedMPCError("split-byte measurement requires unpacked material")
     stock = "hybrid_tree" if wide else truncation
@@ -205,7 +206,9 @@ def prepare_shared_steps(graph, schedules, truncation, prepare, *,
                 uuid4().hex, digest, [(slots, core) for slots, core, _ in stages],
                 direct_comparisons=truncation == "budgeted",
                 compact_comparisons=truncation == "compact",
-                adaptive_comparisons=truncation == "adaptive",
+                adaptive_comparisons=truncation == "adaptive" or packed_wide,
+                wide_arithmetic=packed_wide, pack_wide_controls=packed_wide,
+                pack_short_controls=packed_wide,
             )
         admission, dealer = mixed.admission, mixed.dealer
         core_bytes = 0  # Included in mixed admission.
@@ -251,7 +254,7 @@ def prepare_shared_steps(graph, schedules, truncation, prepare, *,
                     material, packet, preparation = asdict(issued.material), None, issued.seconds
                     material.update(direct_floors=issued.direct_floors, direct_table_bytes=issued.direct_table_bytes)
                     material["expanded_prefix_bytes"] = issued.expanded_prefix_bytes
-                    if truncation in ("compact", "adaptive"):
+                    if packed_wide or truncation in ("compact", "adaptive"):
                         material.update(compact_key_bytes=issued.compact_key_bytes,
                                         packed_point_key_bytes=issued.packed_point_key_bytes)
                 elif packet_source is None:

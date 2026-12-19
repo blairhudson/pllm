@@ -34,7 +34,9 @@ _TRUNCATION = "hybrid_tree"
 _COUNTS = (4, 16, 256)
 
 
-def vocabulary_fixture(count: int, *, decisions: int = 3) -> tuple[VocabularyFeedbackPlan, np.ndarray]:
+def vocabulary_fixture(
+    count: int, *, decisions: int = 3, single_opening: bool = False,
+) -> tuple[VocabularyFeedbackPlan, np.ndarray]:
     """Reuse active attention and MLP weights; generate an untied public token head."""
     source, prompt = _feedback_fixture(
         reduced_rounds=True, reciprocal_method="lookup", tight_bound=True, cancel_weight_factor=True,
@@ -50,7 +52,10 @@ def vocabulary_fixture(count: int, *, decisions: int = 3) -> tuple[VocabularyFee
     embeddings = rng.integers(-76, 77, size=(count, width), dtype=np.int64)
     weights = rng.integers(-4, 5, size=(count, width), dtype=np.int8)
     bound = int(np.abs(weights.astype(np.int64)).sum(axis=1).max()) * layers[-1].output_bound
-    vocabulary = PrivateVocabularyPlan(embeddings, bound, layers[0].attention.scale)
+    vocabulary = PrivateVocabularyPlan(
+        embeddings, bound, layers[0].attention.scale, algorithm="radix_fss" if single_opening else "tree",
+        single_opening=single_opening,
+    )
     return VocabularyFeedbackPlan(tuple(layers), vocabulary, weights, decisions=decisions), prompt
 
 
@@ -64,8 +69,10 @@ def _feedback_oracle(plan, prompt):
             hidden, keys, values = _oracle(layer, hidden, check_decode=False)
             cache.extend((keys, values))
         logits = hidden[0, -1] @ plan.head_weight.astype(np.int64).T
-        token = int(np.argmax(logits))
-        embedding = plan.vocabulary.embeddings[None, token:token + 1]
+        index = int(np.argmax(logits))
+        ids = plan.vocabulary.original_ids
+        token = index if ids is None else ids[index]
+        embedding = plan.vocabulary.embeddings[None, index:index + 1]
         yield token, embedding, cache
         rows = np.concatenate((rows, embedding), axis=1)
 
@@ -80,7 +87,8 @@ def _hash_rows(rows):
 def _verify_choice(tokens, embeddings, peers, generation, plan, expected, reference_embedding, consumed):
     left = peers[0].state
     token = reconstruct_token(
-        *tokens, vocabulary_size=plan.candidates, expected_commitment_digest=bytes.fromhex(left.commitment.digest),
+        *tokens, vocabulary_size=plan.original_count or plan.candidates,
+        expected_commitment_digest=bytes.fromhex(left.commitment.digest),
         expected_channel_id=left.channel_id, expected_generation_id=generation,
         consumed_generation_ids=consumed,
     )
@@ -92,11 +100,13 @@ def _verify_choice(tokens, embeddings, peers, generation, plan, expected, refere
 
 
 async def _measure_vocabulary_steps(
-    link, graph, schedules, comparisons, prepare, execute, verify, *, native_threads,
+    link, graph, schedules, comparisons, prepare, execute, verify, *, native_threads, single_opening=False,
 ):
     began = perf_counter()
     if not any(comparisons):
-        prepared = prepare_shared_steps(graph, schedules, _TRUNCATION, prepare, native_threads=native_threads)
+        prepared = prepare_shared_steps(
+            graph, schedules, "packed_wide" if single_opening else _TRUNCATION, prepare, native_threads=native_threads,
+        )
         return await _execute_prepared_vocabulary_steps(link, prepared, execute, verify, began)
     digest = hashlib.sha256(graph.encode()).hexdigest()
     dealer = ReferenceDealer(uuid4().hex, opened_element_budget=16_384)
@@ -165,24 +175,27 @@ async def measure_vocabulary_selection(
         return tuple(task.result() for task in tasks)
 
     def verify(_, results):
-        expected = int(np.argmax(logits[0]))
+        index = int(np.argmax(logits[0]))
+        expected = index if plan.original_ids is None else plan.original_ids[index]
         verified = _verify_choice(
             tuple(r.token for r in results), tuple(r.embedding for r in results), peers,
-            generation, plan, expected, plan.embeddings[None, expected:expected + 1], set(),
+            generation, plan, expected, plan.embeddings[None, index:index + 1], set(),
         )
         if plan.projected_embeddings is not None:
             projected = reconstruct(*(r.projected_embedding for r in results)).view(np.int64)
-            np.testing.assert_array_equal(projected, plan.projected_embeddings[None, expected:expected + 1])
+            np.testing.assert_array_equal(projected, plan.projected_embeddings[None, index:index + 1])
             verified["projected_embedding_sha256"] = _hash_rows([projected])
         return verified
 
     measured = await _measure_vocabulary_steps(
         link, graph, [(floors, products)], [comparisons], prepare, execute, verify, native_threads=native_threads,
+        single_opening=plan.single_opening,
     )
     return dict(
         arm="selection_signed_extremes", algorithm=plan.algorithm, candidates=plan.candidates,
         width=plan.embeddings.shape[1], logit_bound=plan.logit_bound,
         comparison_bits=(2 * plan.logit_bound).bit_length(), comparison_elements=plan.candidates - 1,
+        single_opening=plan.single_opening, comparison_floor_bits=floors[0][2] if floors else None,
         record_move_products=sum(map(prod, products.values())), **measured,
     )
 
@@ -256,7 +269,7 @@ async def measure_vocabulary_feedback(
         local_schedule_seconds = perf_counter() - started
         measured = await _measure_vocabulary_steps(
             link, graph, schedules, comparisons, prepare, execution.execute, execution.verify,
-            native_threads=native_threads,
+            native_threads=native_threads, single_opening=plan.vocabulary.single_opening,
         )
     finally:
         execution.cancel()
