@@ -56,6 +56,8 @@ key bytes and 10,674,164 body bytes. Excluding selector costs still leaves
 2,766,092 key bytes and 9,024,692 body bytes, above the 2 MiB and 8 MiB
 limits. These are [SDK quotes](../../../../tests/test_shared_vocabulary_staircase_fusion.py),
 not executed responses or bounds on all possible schedules.
+The [follow-up 64-decision run](../vocabulary-cycle-64/README.md) fits
+the same limits with a different schedule.
 
 Across ten runs, **654 decisions** matched the original integer oracle on
 token, embedding and resident KV. Step inventories matched delivered
