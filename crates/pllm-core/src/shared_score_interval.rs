@@ -9,11 +9,12 @@ use crate::{
 use zeroize::Zeroizing;
 
 pub use crate::shared_dpf::MAX_BATCH_KEYS as MAX_SCORE_BATCH_KEYS;
+pub const MAX_SCORE_COLUMNS: usize = 32;
+pub const MAX_SCORE_EVALUATE_HMACS: usize = 8_000_000;
 
 // Match shared_dpf._stretch (0, 1) and shared_dpf._ring_leaf (3).
 const DOMAIN: &[u8] = b"pllm.two_party_point_fss.v1";
 const MAX_BITS: usize = 16;
-const MAX_EVALUATE_HMACS: usize = 8_000_000;
 const INDEX_BYTES: usize = 2;
 const RING_BYTES: usize = 8;
 const CONTROL_OFFSET: usize = SEED_BYTES + RING_BYTES;
@@ -21,7 +22,13 @@ const WORD_BYTES: usize = CONTROL_OFFSET + 1;
 const CHANGE_BYTES: usize = INDEX_BYTES + RING_BYTES;
 
 type State = ([u8; SEED_BYTES], u8);
-type WeightedIndex = (u16, u64);
+
+#[derive(Clone, Copy)]
+struct WeightedIndex {
+    index: u16,
+    column: u8,
+    weight: u64,
+}
 
 fn key_bytes(bits: usize) -> usize {
     SEED_BYTES + bits * WORD_BYTES
@@ -114,34 +121,49 @@ fn issue_lane(point: u16, bits: usize, roots: &[u8], left: &mut [u8], right: &mu
     right[SEED_BYTES..].copy_from_slice(&left[SEED_BYTES..]);
 }
 
-fn weighted_suffix(state: &State, level_words: &[u8], bit: u16, queries: &[WeightedIndex]) -> u64 {
+fn weighted_suffix(
+    state: &State,
+    level_words: &[u8],
+    bit: u16,
+    queries: &[WeightedIndex],
+    totals: &mut [u64],
+) {
     // The ordered queries reaching a node agree on all earlier bits.
-    let (zero, one) = queries.split_at(queries.partition_point(|(query, _)| query & bit == 0));
+    let (zero, one) = queries.split_at(queries.partition_point(|query| query.index & bit == 0));
     let (word, remaining) = level_words.split_at(WORD_BYTES);
     let flags = word[CONTROL_OFFSET];
+    let mut weights = [0u64; MAX_SCORE_COLUMNS];
+    for query in zero {
+        let weight = &mut weights[usize::from(query.column)];
+        *weight = weight.wrapping_add(query.weight);
+    }
+    let weights = &weights[..totals.len()];
+    let has_weight = weights.iter().any(|&weight| weight != 0);
+    let follow_right = bit > 1 && !one.is_empty();
+    let follow_left = bit > 1 && !zero.is_empty();
+    if !has_weight && !follow_right && !follow_left {
+        return;
+    }
     let prg = HmacSha256::new(&state.0, DOMAIN);
-    let weight = zero
-        .iter()
-        .fold(0u64, |sum, &(_, weight)| sum.wrapping_add(weight));
-    let mut total = 0u64;
-    if weight != 0 || (bit > 1 && !one.is_empty()) {
+    if has_weight || follow_right {
         let mut right = Zeroizing::new(branch(&prg, 1));
         correct(&mut right, state.1, &word[..SEED_BYTES], flags >> 1);
-        if weight != 0 {
+        if has_weight {
             let correction = read_ring(&word[SEED_BYTES..CONTROL_OFFSET]);
             let prefix = leaf(&right.0).wrapping_add(correction.wrapping_mul(u64::from(right.1)));
-            total = weight.wrapping_mul(prefix);
+            for (total, weight) in totals.iter_mut().zip(weights) {
+                *total = total.wrapping_add(weight.wrapping_mul(prefix));
+            }
         }
-        if bit > 1 && !one.is_empty() {
-            total = total.wrapping_add(weighted_suffix(&right, remaining, bit >> 1, one));
+        if follow_right {
+            weighted_suffix(&right, remaining, bit >> 1, one, totals);
         }
     }
-    if bit > 1 && !zero.is_empty() {
+    if follow_left {
         let mut left = Zeroizing::new(branch(&prg, 0));
         correct(&mut left, state.1, &word[..SEED_BYTES], flags);
-        total = total.wrapping_add(weighted_suffix(&left, remaining, bit >> 1, zero));
+        weighted_suffix(&left, remaining, bit >> 1, zero, totals);
     }
-    total
 }
 
 fn evaluate_lane(
@@ -150,51 +172,70 @@ fn evaluate_lane(
     bits: usize,
     opened: u16,
     changes: &[WeightedIndex],
-    last: u64,
-    total_change: u64,
-) -> u64 {
+    last: &[u64],
+    output: &mut [u8],
+) {
     let mask = u16::MAX >> (MAX_BITS - bits);
-    let mut public = last;
-    let mut queries = Vec::with_capacity(changes.len() + 1);
-    queries.push((opened, total_change));
-    for &(threshold, delta) in changes {
-        queries.push((opened.wrapping_sub(threshold) & mask, delta.wrapping_neg()));
-        if opened < threshold {
-            public = public.wrapping_sub(delta);
+    let mut totals = Zeroizing::new([0u64; MAX_SCORE_COLUMNS]);
+    let totals = &mut totals[..last.len()];
+    let (wrapped, direct) =
+        changes.split_at(changes.partition_point(|change| change.index > opened));
+    let mut queries = Vec::with_capacity(changes.len());
+    // Descending thresholds become ascending queries after cyclic rotation.
+    for change in direct.iter().chain(wrapped) {
+        queries.push(WeightedIndex {
+            index: opened.wrapping_sub(change.index) & mask,
+            ..*change
+        });
+    }
+    if !queries.is_empty() {
+        let root = Zeroizing::new((key[..SEED_BYTES].try_into().unwrap(), party));
+        weighted_suffix(&root, &key[SEED_BYTES..], 1 << (bits - 1), &queries, totals);
+    }
+    if party == 0 {
+        for (total, last) in totals.iter_mut().zip(last) {
+            *total = total.wrapping_add(*last);
+        }
+        for change in wrapped {
+            let total = &mut totals[usize::from(change.column)];
+            *total = total.wrapping_add(change.weight);
         }
     }
-    queries.sort_unstable_by_key(|(query, _)| *query);
-    let root = Zeroizing::new((key[..SEED_BYTES].try_into().unwrap(), party));
-    let value = weighted_suffix(&root, &key[SEED_BYTES..], 1 << (bits - 1), &queries);
-    signed(value, party).wrapping_add(if party == 0 { public } else { 0 })
+    for (word, &total) in output.chunks_exact_mut(RING_BYTES).zip(totals.iter()) {
+        word.copy_from_slice(&signed(total, party).to_le_bytes());
+    }
 }
 
 fn parse_changes(
     packed: &[u8],
     bits: usize,
-    lanes: usize,
-) -> Result<Vec<WeightedIndex>, &'static str> {
-    let count = packed.len() / CHANGE_BYTES;
-    if packed.len() % CHANGE_BYTES != 0 || count >= 1 << bits {
-        return Err("invalid score interval change table length");
-    }
-    // Match the schedule's per-role evaluation bound. No unchecked work
-    // multiplier is supplied by callers, including those bypassing Python.
-    if 3 * bits * (count + 1) * lanes > MAX_EVALUATE_HMACS {
-        return Err("score interval batch exceeds evaluation work limit");
-    }
-    let mut changes = Vec::with_capacity(count);
+    column: u8,
+    changes: &mut Vec<WeightedIndex>,
+) -> Result<(), &'static str> {
     let mut previous = 0;
+    let mut total = 0u64;
     for entry in packed.chunks_exact(CHANGE_BYTES) {
         let threshold = read_index(&entry[..INDEX_BYTES]);
         let delta = read_ring(&entry[INDEX_BYTES..]);
         if threshold <= previous || u32::from(threshold) >= 1 << bits || delta == 0 {
             return Err("invalid score interval change table entry");
         }
-        changes.push((threshold, delta));
+        changes.push(WeightedIndex {
+            index: threshold,
+            column,
+            weight: delta.wrapping_neg(),
+        });
+        total = total.wrapping_add(delta);
         previous = threshold;
     }
-    Ok(changes)
+    if total != 0 {
+        changes.push(WeightedIndex {
+            index: 0,
+            column,
+            weight: total,
+        });
+    }
+    Ok(())
 }
 
 pub struct ScoreIntervalExecutor(Executor);
@@ -250,12 +291,46 @@ impl ScoreIntervalExecutor {
         changes: &[u8],
         last: u64,
     ) -> Result<Zeroizing<Vec<u8>>, &'static str> {
+        self.evaluate_columns(body, party, bits, opened, &[(changes, last)])
+    }
+
+    /// Evaluate public columns for the same party-local key lanes and openings.
+    /// Returns packed LE u64 shares in lane-major order, columns contiguous.
+    pub fn evaluate_columns(
+        &self,
+        body: &[u8],
+        party: u8,
+        bits: usize,
+        opened: &[u8],
+        columns: &[(&[u8], u64)],
+    ) -> Result<Zeroizing<Vec<u8>>, &'static str> {
         let lanes = geometry(opened, bits)?;
         let width = key_bytes(bits);
         if party > 1 || body.len() != lanes * width {
             return Err("invalid score interval party or key body length");
         }
-        let changes = parse_changes(changes, bits, lanes)?;
+        if !(1..=MAX_SCORE_COLUMNS).contains(&columns.len()) {
+            return Err("invalid score interval column count");
+        }
+        let mut query_count = 0;
+        for (packed, _) in columns {
+            let count = packed.len() / CHANGE_BYTES;
+            if packed.len() % CHANGE_BYTES != 0 || count >= 1 << bits {
+                return Err("invalid score interval change table length");
+            }
+            query_count += count + 1;
+        }
+        // Charge the unfused work, even though columns can share traversals.
+        if query_count > MAX_SCORE_EVALUATE_HMACS / (3 * bits * lanes) {
+            return Err("score interval batch exceeds evaluation work limit");
+        }
+        let mut changes = Vec::with_capacity(query_count);
+        let mut last = [0; MAX_SCORE_COLUMNS];
+        for (index, &(packed, value)) in columns.iter().enumerate() {
+            parse_changes(packed, bits, index as u8, &mut changes)?;
+            last[index] = value;
+        }
+        changes.sort_unstable_by(|left, right| right.index.cmp(&left.index));
         if body.chunks_exact(width).any(|key| {
             key[SEED_BYTES..]
                 .chunks_exact(WORD_BYTES)
@@ -263,22 +338,24 @@ impl ScoreIntervalExecutor {
         }) {
             return Err("invalid score interval control word");
         }
-        let total_change = changes
-            .iter()
-            .fold(0u64, |sum, &(_, delta)| sum.wrapping_add(delta));
-        let mut output = Zeroizing::new(vec![0; lanes * RING_BYTES]);
-        self.0.rows(&mut output, RING_BYTES, |lane, row| {
-            let value = evaluate_lane(
+        let row_bytes = columns.len() * RING_BYTES;
+        let mut output = Zeroizing::new(vec![0; lanes * row_bytes]);
+        let evaluate = |lane, row: &mut [u8]| {
+            evaluate_lane(
                 &body[lane * width..(lane + 1) * width],
                 party,
                 bits,
                 index_at(opened, lane),
                 &changes,
-                last,
-                total_change,
+                &last[..columns.len()],
+                row,
             );
-            row.copy_from_slice(&value.to_le_bytes());
-        });
+        };
+        if lanes == 1 {
+            evaluate(0, &mut output);
+        } else {
+            self.0.rows(&mut output, row_bytes, evaluate);
+        }
         Ok(output)
     }
 }

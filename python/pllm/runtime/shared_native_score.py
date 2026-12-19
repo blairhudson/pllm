@@ -19,11 +19,12 @@ class NativeScoreExecutor:
         if type(threads) is not int or not 1 <= threads <= 8:
             raise SharedMPCError("score interval threads must be in 1..=8")
         try:
-            from pllm._native import _SCORE_INTERVAL_MAX_BATCH_KEYS, _ScoreIntervalExecutor
+            from pllm import _native
 
-            self._executor = _ScoreIntervalExecutor(threads)
-            self._batch_keys = _SCORE_INTERVAL_MAX_BATCH_KEYS
-        except (ImportError, ValueError) as exc:
+            self._executor = _native._ScoreIntervalExecutor(threads)
+            self._batch_keys = _native._SCORE_INTERVAL_MAX_BATCH_KEYS
+            self._batch_work = getattr(_native, "_SCORE_INTERVAL_MAX_EVALUATE_HMACS", 0)
+        except (AttributeError, ImportError, ValueError) as exc:
             raise SharedMPCError("could not initialize native score interval executor") from exc
 
     @contextmanager
@@ -60,6 +61,36 @@ class NativeScoreExecutor:
                     body[start * width:stop * width], party, bits, batch.tobytes(), packed_changes, last,
                 )
                 output[start:stop] = np.frombuffer(shares, dtype="<u8")
+        except (TypeError, ValueError, OverflowError):
+            raise SharedMPCError("native score interval evaluation failed") from None
+        return output
+
+    def _evaluate_columns(
+        self, body: bytes, party: int, bits: int, opened: np.ndarray, width: int,
+        columns: tuple[tuple[tuple[tuple[int, int], ...], int], ...],
+    ) -> np.ndarray:
+        # Keep the old native cap per call even when the admitted schedule
+        # accounts for shared prefixes more tightly than the native cap.
+        work_per_lane = 3 * bits * sum(len(changes) + 1 for changes, _ in columns)
+        batch_keys = min(self._batch_keys, self._batch_work // work_per_lane)
+        if len(columns) == 1 or batch_keys == 0:
+            return np.column_stack([
+                self._evaluate(body, party, bits, opened, width, changes, last)
+                for changes, last in columns
+            ])
+        output = np.empty((opened.size, len(columns)), dtype=np.uint64)
+        try:
+            packed = tuple(
+                (b"".join(_CHANGE.pack(threshold, delta) for threshold, delta in changes), last)
+                for changes, last in columns
+            )
+            for start in range(0, opened.size, batch_keys):
+                stop = min(start + batch_keys, opened.size)
+                batch = opened.flat[start:stop].astype("<u2", copy=False)
+                shares = self._executor.evaluate_columns(
+                    body[start * width:stop * width], party, bits, batch.tobytes(), packed,
+                )
+                output[start:stop] = np.frombuffer(shares, dtype="<u8").reshape(-1, len(columns))
         except (TypeError, ValueError, OverflowError):
             raise SharedMPCError("native score interval evaluation failed") from None
         return output
