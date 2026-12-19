@@ -4,7 +4,8 @@
 four fresh replacement fills. Throughput rose from [0.917](wan-fast50.json)
 to **1.012 tokens/s** (+10.3%). Each 16-token response including refill
 finished in 15.69–15.92 seconds (1.005–1.020 TPS). Cold throughput, which
-also charges the first fill, was **0.995 TPS**. The 1.10 TPS stretch is open.
+also charges the first fill, was **0.995 TPS**. The [next comparison](../vocabulary-cycle-scale/README.md)
+reached 1.10 TPS with both a fresh control and smaller keys.
 
 These are generated two-layer decoder measurements with a complete head,
 four native threads and in-process client shares. Paced TCP enforced shared
