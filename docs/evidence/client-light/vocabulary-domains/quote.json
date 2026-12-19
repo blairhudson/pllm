@@ -1,0 +1,97 @@
+{
+  "schema": "pllm.shared_vocabulary_domain_quote.v1",
+  "scope": "selector packed key estimate only; no material issue or transport",
+  "candidates": 256,
+  "width": 16,
+  "depth": 2,
+  "decisions": 16,
+  "hidden_bound": 168,
+  "head_digest": "0de3ed47c7eef7abe45d926b702ff40b873179c95bad59adee1717bca40b3fe0",
+  "per_level": [
+    {
+      "level": 0,
+      "signed_bound": 12432,
+      "required_bits": {
+        "12": 1,
+        "13": 71,
+        "14": 56
+      }
+    },
+    {
+      "level": 1,
+      "signed_bound": 12600,
+      "required_bits": {
+        "13": 11,
+        "14": 53
+      }
+    },
+    {
+      "level": 2,
+      "signed_bound": 13608,
+      "required_bits": {
+        "14": 32
+      }
+    },
+    {
+      "level": 3,
+      "signed_bound": 11592,
+      "required_bits": {
+        "14": 16
+      }
+    },
+    {
+      "level": 4,
+      "signed_bound": 13776,
+      "required_bits": {
+        "14": 8
+      }
+    },
+    {
+      "level": 5,
+      "signed_bound": 12936,
+      "required_bits": {
+        "14": 4
+      }
+    },
+    {
+      "level": 6,
+      "signed_bound": 13776,
+      "required_bits": {
+        "14": 2
+      }
+    },
+    {
+      "level": 7,
+      "signed_bound": 15288,
+      "required_bits": {
+        "14": 1
+      }
+    }
+  ],
+  "arms": {
+    "current": {
+      "key_bytes_per_party_per_decision": 105060,
+      "comparison_slots_per_decision": 8,
+      "key_bytes_per_party_per_response": 1680960,
+      "key_savings_vs_current_percent": 0.0
+    },
+    "supported_grouped": {
+      "key_bytes_per_party_per_decision": 105060,
+      "comparison_slots_per_decision": 8,
+      "key_bytes_per_party_per_response": 1680960,
+      "key_savings_vs_current_percent": 0.0
+    },
+    "theoretical_level": {
+      "key_bytes_per_party_per_decision": 92693,
+      "comparison_slots_per_decision": 8,
+      "key_bytes_per_party_per_response": 1483088,
+      "key_savings_vs_current_percent": 11.771368741671425
+    },
+    "theoretical_grouped": {
+      "key_bytes_per_party_per_decision": 90657,
+      "comparison_slots_per_decision": 11,
+      "key_bytes_per_party_per_response": 1450512,
+      "key_savings_vs_current_percent": 13.709308966304969
+    }
+  }
+}
