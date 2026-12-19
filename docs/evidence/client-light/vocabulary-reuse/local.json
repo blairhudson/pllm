@@ -1,0 +1,1872 @@
+{
+  "schema": "pllm.shared_vocabulary_reuse_probe.v1",
+  "scope": "local public bounds and synthetic exact counterexamples; no private execution or transport",
+  "cases": [
+    {
+      "candidates": 256,
+      "decisions": 16,
+      "local_certificate_seconds": 0.6596055417321622,
+      "layer_output_width": 4,
+      "qkv_width": 8,
+      "continued_counterexample_candidate_id": 0,
+      "positions": [
+        {
+          "position": 0,
+          "context": 1,
+          "whole_layer_table_eligible": false,
+          "counterexample": [
+            {
+              "prompt_word": -80,
+              "previous_id": null,
+              "layer_output": [
+                -82,
+                -80,
+                -82,
+                -80
+              ]
+            },
+            {
+              "prompt_word": 80,
+              "previous_id": null,
+              "layer_output": [
+                79,
+                79,
+                79,
+                79
+              ]
+            }
+          ]
+        },
+        {
+          "position": 1,
+          "context": 2,
+          "whole_layer_table_eligible": false,
+          "counterexample": [
+            {
+              "prompt_word": -80,
+              "previous_id": null,
+              "layer_output": [
+                -20,
+                -11,
+                -53,
+                -6
+              ]
+            },
+            {
+              "prompt_word": 80,
+              "previous_id": null,
+              "layer_output": [
+                -20,
+                -12,
+                -52,
+                -7
+              ]
+            }
+          ],
+          "layer_output_certified_candidate_lanes": 0,
+          "qkv_certified_candidates_by_lane": [
+            190,
+            191,
+            183,
+            196,
+            195,
+            189,
+            189,
+            177
+          ],
+          "qkv_lanes_certified_for_all_candidates": []
+        },
+        {
+          "position": 2,
+          "context": 3,
+          "whole_layer_table_eligible": false,
+          "counterexample": [
+            {
+              "prompt_word": -80,
+              "previous_id": 2,
+              "layer_output": [
+                -20,
+                -11,
+                -53,
+                -6
+              ]
+            },
+            {
+              "prompt_word": 80,
+              "previous_id": 13,
+              "layer_output": [
+                -20,
+                -12,
+                -52,
+                -7
+              ]
+            }
+          ],
+          "layer_output_certified_candidate_lanes": 0,
+          "qkv_certified_candidates_by_lane": [
+            191,
+            191,
+            183,
+            196,
+            196,
+            189,
+            189,
+            177
+          ],
+          "qkv_lanes_certified_for_all_candidates": []
+        },
+        {
+          "position": 3,
+          "context": 4,
+          "whole_layer_table_eligible": false,
+          "counterexample": [
+            {
+              "prompt_word": -80,
+              "previous_id": 2,
+              "layer_output": [
+                -19,
+                -11,
+                -53,
+                -6
+              ]
+            },
+            {
+              "prompt_word": 80,
+              "previous_id": 13,
+              "layer_output": [
+                -20,
+                -12,
+                -52,
+                -7
+              ]
+            }
+          ],
+          "layer_output_certified_candidate_lanes": 0,
+          "qkv_certified_candidates_by_lane": [
+            191,
+            191,
+            183,
+            196,
+            196,
+            189,
+            189,
+            177
+          ],
+          "qkv_lanes_certified_for_all_candidates": []
+        },
+        {
+          "position": 4,
+          "context": 5,
+          "whole_layer_table_eligible": false,
+          "counterexample": [
+            {
+              "prompt_word": -80,
+              "previous_id": 2,
+              "layer_output": [
+                -19,
+                -11,
+                -53,
+                -6
+              ]
+            },
+            {
+              "prompt_word": 80,
+              "previous_id": 13,
+              "layer_output": [
+                -20,
+                -12,
+                -52,
+                -7
+              ]
+            }
+          ],
+          "layer_output_certified_candidate_lanes": 0,
+          "qkv_certified_candidates_by_lane": [
+            191,
+            191,
+            183,
+            196,
+            196,
+            189,
+            189,
+            177
+          ],
+          "qkv_lanes_certified_for_all_candidates": []
+        },
+        {
+          "position": 5,
+          "context": 6,
+          "whole_layer_table_eligible": false,
+          "counterexample": [
+            {
+              "prompt_word": -80,
+              "previous_id": 2,
+              "layer_output": [
+                -19,
+                -11,
+                -53,
+                -6
+              ]
+            },
+            {
+              "prompt_word": 80,
+              "previous_id": 13,
+              "layer_output": [
+                -20,
+                -12,
+                -52,
+                -7
+              ]
+            }
+          ],
+          "layer_output_certified_candidate_lanes": 0,
+          "qkv_certified_candidates_by_lane": [
+            191,
+            191,
+            183,
+            196,
+            197,
+            189,
+            189,
+            177
+          ],
+          "qkv_lanes_certified_for_all_candidates": []
+        },
+        {
+          "position": 6,
+          "context": 7,
+          "whole_layer_table_eligible": false,
+          "counterexample": [
+            {
+              "prompt_word": -80,
+              "previous_id": 2,
+              "layer_output": [
+                -19,
+                -11,
+                -53,
+                -6
+              ]
+            },
+            {
+              "prompt_word": 80,
+              "previous_id": 13,
+              "layer_output": [
+                -20,
+                -12,
+                -52,
+                -7
+              ]
+            }
+          ],
+          "layer_output_certified_candidate_lanes": 0,
+          "qkv_certified_candidates_by_lane": [
+            191,
+            191,
+            183,
+            196,
+            197,
+            189,
+            189,
+            177
+          ],
+          "qkv_lanes_certified_for_all_candidates": []
+        },
+        {
+          "position": 7,
+          "context": 8,
+          "whole_layer_table_eligible": false,
+          "counterexample": [
+            {
+              "prompt_word": -80,
+              "previous_id": 2,
+              "layer_output": [
+                -19,
+                -11,
+                -53,
+                -6
+              ]
+            },
+            {
+              "prompt_word": 80,
+              "previous_id": 13,
+              "layer_output": [
+                -20,
+                -12,
+                -52,
+                -7
+              ]
+            }
+          ],
+          "layer_output_certified_candidate_lanes": 0,
+          "qkv_certified_candidates_by_lane": [
+            191,
+            191,
+            183,
+            196,
+            197,
+            189,
+            189,
+            177
+          ],
+          "qkv_lanes_certified_for_all_candidates": []
+        },
+        {
+          "position": 8,
+          "context": 9,
+          "whole_layer_table_eligible": false,
+          "counterexample": [
+            {
+              "prompt_word": -80,
+              "previous_id": 2,
+              "layer_output": [
+                -19,
+                -11,
+                -53,
+                -6
+              ]
+            },
+            {
+              "prompt_word": 80,
+              "previous_id": 13,
+              "layer_output": [
+                -20,
+                -12,
+                -52,
+                -7
+              ]
+            }
+          ],
+          "layer_output_certified_candidate_lanes": 0,
+          "qkv_certified_candidates_by_lane": [
+            191,
+            191,
+            183,
+            196,
+            197,
+            189,
+            189,
+            177
+          ],
+          "qkv_lanes_certified_for_all_candidates": []
+        },
+        {
+          "position": 9,
+          "context": 10,
+          "whole_layer_table_eligible": false,
+          "counterexample": [
+            {
+              "prompt_word": -80,
+              "previous_id": 2,
+              "layer_output": [
+                -19,
+                -11,
+                -53,
+                -6
+              ]
+            },
+            {
+              "prompt_word": 80,
+              "previous_id": 13,
+              "layer_output": [
+                -20,
+                -12,
+                -52,
+                -7
+              ]
+            }
+          ],
+          "layer_output_certified_candidate_lanes": 0,
+          "qkv_certified_candidates_by_lane": [
+            191,
+            191,
+            183,
+            196,
+            197,
+            189,
+            189,
+            177
+          ],
+          "qkv_lanes_certified_for_all_candidates": []
+        },
+        {
+          "position": 10,
+          "context": 11,
+          "whole_layer_table_eligible": false,
+          "counterexample": [
+            {
+              "prompt_word": -80,
+              "previous_id": 2,
+              "layer_output": [
+                -19,
+                -11,
+                -53,
+                -6
+              ]
+            },
+            {
+              "prompt_word": 80,
+              "previous_id": 13,
+              "layer_output": [
+                -20,
+                -12,
+                -52,
+                -7
+              ]
+            }
+          ],
+          "layer_output_certified_candidate_lanes": 0,
+          "qkv_certified_candidates_by_lane": [
+            191,
+            191,
+            183,
+            196,
+            197,
+            189,
+            189,
+            177
+          ],
+          "qkv_lanes_certified_for_all_candidates": []
+        },
+        {
+          "position": 11,
+          "context": 12,
+          "whole_layer_table_eligible": false,
+          "counterexample": [
+            {
+              "prompt_word": -80,
+              "previous_id": 2,
+              "layer_output": [
+                -19,
+                -11,
+                -53,
+                -6
+              ]
+            },
+            {
+              "prompt_word": 80,
+              "previous_id": 13,
+              "layer_output": [
+                -20,
+                -12,
+                -52,
+                -7
+              ]
+            }
+          ],
+          "layer_output_certified_candidate_lanes": 0,
+          "qkv_certified_candidates_by_lane": [
+            191,
+            191,
+            183,
+            196,
+            197,
+            189,
+            189,
+            177
+          ],
+          "qkv_lanes_certified_for_all_candidates": []
+        },
+        {
+          "position": 12,
+          "context": 13,
+          "whole_layer_table_eligible": false,
+          "counterexample": [
+            {
+              "prompt_word": -80,
+              "previous_id": 2,
+              "layer_output": [
+                -19,
+                -11,
+                -53,
+                -6
+              ]
+            },
+            {
+              "prompt_word": 80,
+              "previous_id": 13,
+              "layer_output": [
+                -20,
+                -12,
+                -52,
+                -7
+              ]
+            }
+          ],
+          "layer_output_certified_candidate_lanes": 0,
+          "qkv_certified_candidates_by_lane": [
+            191,
+            191,
+            183,
+            196,
+            197,
+            189,
+            189,
+            177
+          ],
+          "qkv_lanes_certified_for_all_candidates": []
+        },
+        {
+          "position": 13,
+          "context": 14,
+          "whole_layer_table_eligible": false,
+          "counterexample": [
+            {
+              "prompt_word": -80,
+              "previous_id": 2,
+              "layer_output": [
+                -19,
+                -11,
+                -53,
+                -6
+              ]
+            },
+            {
+              "prompt_word": 80,
+              "previous_id": 13,
+              "layer_output": [
+                -20,
+                -12,
+                -52,
+                -7
+              ]
+            }
+          ],
+          "layer_output_certified_candidate_lanes": 0,
+          "qkv_certified_candidates_by_lane": [
+            191,
+            191,
+            183,
+            196,
+            197,
+            189,
+            189,
+            177
+          ],
+          "qkv_lanes_certified_for_all_candidates": []
+        },
+        {
+          "position": 14,
+          "context": 15,
+          "whole_layer_table_eligible": false,
+          "counterexample": [
+            {
+              "prompt_word": -80,
+              "previous_id": 2,
+              "layer_output": [
+                -19,
+                -11,
+                -53,
+                -6
+              ]
+            },
+            {
+              "prompt_word": 80,
+              "previous_id": 13,
+              "layer_output": [
+                -20,
+                -12,
+                -52,
+                -7
+              ]
+            }
+          ],
+          "layer_output_certified_candidate_lanes": 0,
+          "qkv_certified_candidates_by_lane": [
+            191,
+            191,
+            183,
+            196,
+            197,
+            189,
+            189,
+            177
+          ],
+          "qkv_lanes_certified_for_all_candidates": []
+        },
+        {
+          "position": 15,
+          "context": 16,
+          "whole_layer_table_eligible": false,
+          "counterexample": [
+            {
+              "prompt_word": -80,
+              "previous_id": 2,
+              "layer_output": [
+                -19,
+                -11,
+                -53,
+                -6
+              ]
+            },
+            {
+              "prompt_word": 80,
+              "previous_id": 13,
+              "layer_output": [
+                -20,
+                -12,
+                -52,
+                -7
+              ]
+            }
+          ],
+          "layer_output_certified_candidate_lanes": 0,
+          "qkv_certified_candidates_by_lane": [
+            191,
+            191,
+            183,
+            196,
+            197,
+            189,
+            189,
+            177
+          ],
+          "qkv_lanes_certified_for_all_candidates": []
+        }
+      ]
+    },
+    {
+      "candidates": 512,
+      "decisions": 16,
+      "local_certificate_seconds": 1.3744785422459245,
+      "layer_output_width": 4,
+      "qkv_width": 8,
+      "continued_counterexample_candidate_id": 0,
+      "positions": [
+        {
+          "position": 0,
+          "context": 1,
+          "whole_layer_table_eligible": false,
+          "counterexample": [
+            {
+              "prompt_word": -80,
+              "previous_id": null,
+              "layer_output": [
+                -82,
+                -80,
+                -82,
+                -80
+              ]
+            },
+            {
+              "prompt_word": 80,
+              "previous_id": null,
+              "layer_output": [
+                79,
+                79,
+                79,
+                79
+              ]
+            }
+          ]
+        },
+        {
+          "position": 1,
+          "context": 2,
+          "whole_layer_table_eligible": false,
+          "counterexample": [
+            {
+              "prompt_word": -80,
+              "previous_id": null,
+              "layer_output": [
+                56,
+                -49,
+                -68,
+                -9
+              ]
+            },
+            {
+              "prompt_word": 80,
+              "previous_id": null,
+              "layer_output": [
+                56,
+                -50,
+                -67,
+                -10
+              ]
+            }
+          ],
+          "layer_output_certified_candidate_lanes": 0,
+          "qkv_certified_candidates_by_lane": [
+            402,
+            393,
+            388,
+            386,
+            375,
+            385,
+            399,
+            389
+          ],
+          "qkv_lanes_certified_for_all_candidates": []
+        },
+        {
+          "position": 2,
+          "context": 3,
+          "whole_layer_table_eligible": false,
+          "counterexample": [
+            {
+              "prompt_word": -80,
+              "previous_id": 454,
+              "layer_output": [
+                56,
+                -49,
+                -68,
+                -9
+              ]
+            },
+            {
+              "prompt_word": 80,
+              "previous_id": 172,
+              "layer_output": [
+                56,
+                -50,
+                -67,
+                -10
+              ]
+            }
+          ],
+          "layer_output_certified_candidate_lanes": 0,
+          "qkv_certified_candidates_by_lane": [
+            402,
+            393,
+            387,
+            386,
+            374,
+            385,
+            399,
+            389
+          ],
+          "qkv_lanes_certified_for_all_candidates": []
+        },
+        {
+          "position": 3,
+          "context": 4,
+          "whole_layer_table_eligible": false,
+          "counterexample": [
+            {
+              "prompt_word": -80,
+              "previous_id": 454,
+              "layer_output": [
+                56,
+                -49,
+                -68,
+                -9
+              ]
+            },
+            {
+              "prompt_word": 80,
+              "previous_id": 172,
+              "layer_output": [
+                56,
+                -50,
+                -67,
+                -10
+              ]
+            }
+          ],
+          "layer_output_certified_candidate_lanes": 0,
+          "qkv_certified_candidates_by_lane": [
+            402,
+            393,
+            387,
+            386,
+            373,
+            385,
+            399,
+            389
+          ],
+          "qkv_lanes_certified_for_all_candidates": []
+        },
+        {
+          "position": 4,
+          "context": 5,
+          "whole_layer_table_eligible": false,
+          "counterexample": [
+            {
+              "prompt_word": -80,
+              "previous_id": 454,
+              "layer_output": [
+                57,
+                -49,
+                -68,
+                -9
+              ]
+            },
+            {
+              "prompt_word": 80,
+              "previous_id": 172,
+              "layer_output": [
+                56,
+                -50,
+                -67,
+                -10
+              ]
+            }
+          ],
+          "layer_output_certified_candidate_lanes": 0,
+          "qkv_certified_candidates_by_lane": [
+            402,
+            393,
+            387,
+            386,
+            373,
+            385,
+            399,
+            389
+          ],
+          "qkv_lanes_certified_for_all_candidates": []
+        },
+        {
+          "position": 5,
+          "context": 6,
+          "whole_layer_table_eligible": false,
+          "counterexample": [
+            {
+              "prompt_word": -80,
+              "previous_id": 454,
+              "layer_output": [
+                57,
+                -49,
+                -68,
+                -9
+              ]
+            },
+            {
+              "prompt_word": 80,
+              "previous_id": 172,
+              "layer_output": [
+                56,
+                -50,
+                -67,
+                -10
+              ]
+            }
+          ],
+          "layer_output_certified_candidate_lanes": 0,
+          "qkv_certified_candidates_by_lane": [
+            402,
+            393,
+            387,
+            386,
+            373,
+            384,
+            399,
+            389
+          ],
+          "qkv_lanes_certified_for_all_candidates": []
+        },
+        {
+          "position": 6,
+          "context": 7,
+          "whole_layer_table_eligible": false,
+          "counterexample": [
+            {
+              "prompt_word": -80,
+              "previous_id": 454,
+              "layer_output": [
+                57,
+                -49,
+                -68,
+                -9
+              ]
+            },
+            {
+              "prompt_word": 80,
+              "previous_id": 172,
+              "layer_output": [
+                56,
+                -50,
+                -67,
+                -10
+              ]
+            }
+          ],
+          "layer_output_certified_candidate_lanes": 0,
+          "qkv_certified_candidates_by_lane": [
+            401,
+            393,
+            387,
+            386,
+            372,
+            384,
+            399,
+            389
+          ],
+          "qkv_lanes_certified_for_all_candidates": []
+        },
+        {
+          "position": 7,
+          "context": 8,
+          "whole_layer_table_eligible": false,
+          "counterexample": [
+            {
+              "prompt_word": -80,
+              "previous_id": 454,
+              "layer_output": [
+                57,
+                -49,
+                -68,
+                -9
+              ]
+            },
+            {
+              "prompt_word": 80,
+              "previous_id": 172,
+              "layer_output": [
+                56,
+                -50,
+                -67,
+                -10
+              ]
+            }
+          ],
+          "layer_output_certified_candidate_lanes": 0,
+          "qkv_certified_candidates_by_lane": [
+            401,
+            393,
+            386,
+            386,
+            372,
+            384,
+            397,
+            389
+          ],
+          "qkv_lanes_certified_for_all_candidates": []
+        },
+        {
+          "position": 8,
+          "context": 9,
+          "whole_layer_table_eligible": false,
+          "counterexample": [
+            {
+              "prompt_word": -80,
+              "previous_id": 454,
+              "layer_output": [
+                57,
+                -49,
+                -68,
+                -9
+              ]
+            },
+            {
+              "prompt_word": 80,
+              "previous_id": 172,
+              "layer_output": [
+                56,
+                -50,
+                -67,
+                -10
+              ]
+            }
+          ],
+          "layer_output_certified_candidate_lanes": 0,
+          "qkv_certified_candidates_by_lane": [
+            401,
+            393,
+            386,
+            386,
+            372,
+            384,
+            397,
+            389
+          ],
+          "qkv_lanes_certified_for_all_candidates": []
+        },
+        {
+          "position": 9,
+          "context": 10,
+          "whole_layer_table_eligible": false,
+          "counterexample": [
+            {
+              "prompt_word": -80,
+              "previous_id": 454,
+              "layer_output": [
+                57,
+                -49,
+                -68,
+                -9
+              ]
+            },
+            {
+              "prompt_word": 80,
+              "previous_id": 172,
+              "layer_output": [
+                56,
+                -50,
+                -67,
+                -10
+              ]
+            }
+          ],
+          "layer_output_certified_candidate_lanes": 0,
+          "qkv_certified_candidates_by_lane": [
+            399,
+            393,
+            386,
+            386,
+            372,
+            384,
+            397,
+            389
+          ],
+          "qkv_lanes_certified_for_all_candidates": []
+        },
+        {
+          "position": 10,
+          "context": 11,
+          "whole_layer_table_eligible": false,
+          "counterexample": [
+            {
+              "prompt_word": -80,
+              "previous_id": 454,
+              "layer_output": [
+                57,
+                -49,
+                -68,
+                -9
+              ]
+            },
+            {
+              "prompt_word": 80,
+              "previous_id": 172,
+              "layer_output": [
+                56,
+                -50,
+                -67,
+                -10
+              ]
+            }
+          ],
+          "layer_output_certified_candidate_lanes": 0,
+          "qkv_certified_candidates_by_lane": [
+            399,
+            393,
+            386,
+            386,
+            372,
+            384,
+            397,
+            389
+          ],
+          "qkv_lanes_certified_for_all_candidates": []
+        },
+        {
+          "position": 11,
+          "context": 12,
+          "whole_layer_table_eligible": false,
+          "counterexample": [
+            {
+              "prompt_word": -80,
+              "previous_id": 454,
+              "layer_output": [
+                57,
+                -49,
+                -68,
+                -9
+              ]
+            },
+            {
+              "prompt_word": 80,
+              "previous_id": 172,
+              "layer_output": [
+                56,
+                -50,
+                -67,
+                -10
+              ]
+            }
+          ],
+          "layer_output_certified_candidate_lanes": 0,
+          "qkv_certified_candidates_by_lane": [
+            399,
+            393,
+            386,
+            386,
+            372,
+            384,
+            397,
+            389
+          ],
+          "qkv_lanes_certified_for_all_candidates": []
+        },
+        {
+          "position": 12,
+          "context": 13,
+          "whole_layer_table_eligible": false,
+          "counterexample": [
+            {
+              "prompt_word": -80,
+              "previous_id": 454,
+              "layer_output": [
+                57,
+                -49,
+                -68,
+                -9
+              ]
+            },
+            {
+              "prompt_word": 80,
+              "previous_id": 172,
+              "layer_output": [
+                56,
+                -50,
+                -67,
+                -10
+              ]
+            }
+          ],
+          "layer_output_certified_candidate_lanes": 0,
+          "qkv_certified_candidates_by_lane": [
+            399,
+            393,
+            386,
+            386,
+            372,
+            384,
+            397,
+            389
+          ],
+          "qkv_lanes_certified_for_all_candidates": []
+        },
+        {
+          "position": 13,
+          "context": 14,
+          "whole_layer_table_eligible": false,
+          "counterexample": [
+            {
+              "prompt_word": -80,
+              "previous_id": 454,
+              "layer_output": [
+                57,
+                -49,
+                -68,
+                -9
+              ]
+            },
+            {
+              "prompt_word": 80,
+              "previous_id": 172,
+              "layer_output": [
+                56,
+                -50,
+                -67,
+                -10
+              ]
+            }
+          ],
+          "layer_output_certified_candidate_lanes": 0,
+          "qkv_certified_candidates_by_lane": [
+            399,
+            393,
+            385,
+            386,
+            372,
+            384,
+            397,
+            389
+          ],
+          "qkv_lanes_certified_for_all_candidates": []
+        },
+        {
+          "position": 14,
+          "context": 15,
+          "whole_layer_table_eligible": false,
+          "counterexample": [
+            {
+              "prompt_word": -80,
+              "previous_id": 454,
+              "layer_output": [
+                57,
+                -49,
+                -68,
+                -9
+              ]
+            },
+            {
+              "prompt_word": 80,
+              "previous_id": 172,
+              "layer_output": [
+                56,
+                -50,
+                -67,
+                -10
+              ]
+            }
+          ],
+          "layer_output_certified_candidate_lanes": 0,
+          "qkv_certified_candidates_by_lane": [
+            399,
+            393,
+            385,
+            386,
+            372,
+            384,
+            397,
+            389
+          ],
+          "qkv_lanes_certified_for_all_candidates": []
+        },
+        {
+          "position": 15,
+          "context": 16,
+          "whole_layer_table_eligible": false,
+          "counterexample": [
+            {
+              "prompt_word": -80,
+              "previous_id": 454,
+              "layer_output": [
+                57,
+                -49,
+                -68,
+                -9
+              ]
+            },
+            {
+              "prompt_word": 80,
+              "previous_id": 172,
+              "layer_output": [
+                56,
+                -50,
+                -67,
+                -10
+              ]
+            }
+          ],
+          "layer_output_certified_candidate_lanes": 0,
+          "qkv_certified_candidates_by_lane": [
+            398,
+            393,
+            384,
+            386,
+            371,
+            384,
+            397,
+            389
+          ],
+          "qkv_lanes_certified_for_all_candidates": []
+        }
+      ]
+    },
+    {
+      "candidates": 1024,
+      "decisions": 16,
+      "local_certificate_seconds": 2.8154124170541763,
+      "layer_output_width": 4,
+      "qkv_width": 8,
+      "continued_counterexample_candidate_id": 0,
+      "positions": [
+        {
+          "position": 0,
+          "context": 1,
+          "whole_layer_table_eligible": false,
+          "counterexample": [
+            {
+              "prompt_word": -80,
+              "previous_id": null,
+              "layer_output": [
+                -82,
+                -80,
+                -82,
+                -80
+              ]
+            },
+            {
+              "prompt_word": 80,
+              "previous_id": null,
+              "layer_output": [
+                79,
+                79,
+                79,
+                79
+              ]
+            }
+          ]
+        },
+        {
+          "position": 1,
+          "context": 2,
+          "whole_layer_table_eligible": false,
+          "counterexample": [
+            {
+              "prompt_word": -80,
+              "previous_id": null,
+              "layer_output": [
+                -58,
+                -12,
+                -54,
+                -10
+              ]
+            },
+            {
+              "prompt_word": 80,
+              "previous_id": null,
+              "layer_output": [
+                -57,
+                -13,
+                -53,
+                -11
+              ]
+            }
+          ],
+          "layer_output_certified_candidate_lanes": 0,
+          "qkv_certified_candidates_by_lane": [
+            750,
+            791,
+            760,
+            799,
+            744,
+            753,
+            775,
+            767
+          ],
+          "qkv_lanes_certified_for_all_candidates": []
+        },
+        {
+          "position": 2,
+          "context": 3,
+          "whole_layer_table_eligible": false,
+          "counterexample": [
+            {
+              "prompt_word": -80,
+              "previous_id": 24,
+              "layer_output": [
+                -58,
+                -12,
+                -54,
+                -10
+              ]
+            },
+            {
+              "prompt_word": 80,
+              "previous_id": 48,
+              "layer_output": [
+                -57,
+                -13,
+                -53,
+                -11
+              ]
+            }
+          ],
+          "layer_output_certified_candidate_lanes": 0,
+          "qkv_certified_candidates_by_lane": [
+            748,
+            791,
+            760,
+            799,
+            743,
+            753,
+            775,
+            767
+          ],
+          "qkv_lanes_certified_for_all_candidates": []
+        },
+        {
+          "position": 3,
+          "context": 4,
+          "whole_layer_table_eligible": false,
+          "counterexample": [
+            {
+              "prompt_word": -80,
+              "previous_id": 24,
+              "layer_output": [
+                -58,
+                -12,
+                -54,
+                -10
+              ]
+            },
+            {
+              "prompt_word": 80,
+              "previous_id": 48,
+              "layer_output": [
+                -58,
+                -13,
+                -53,
+                -11
+              ]
+            }
+          ],
+          "layer_output_certified_candidate_lanes": 0,
+          "qkv_certified_candidates_by_lane": [
+            743,
+            791,
+            755,
+            798,
+            739,
+            753,
+            772,
+            767
+          ],
+          "qkv_lanes_certified_for_all_candidates": []
+        },
+        {
+          "position": 4,
+          "context": 5,
+          "whole_layer_table_eligible": false,
+          "counterexample": [
+            {
+              "prompt_word": -80,
+              "previous_id": 24,
+              "layer_output": [
+                -58,
+                -12,
+                -54,
+                -10
+              ]
+            },
+            {
+              "prompt_word": 80,
+              "previous_id": 48,
+              "layer_output": [
+                -58,
+                -13,
+                -53,
+                -11
+              ]
+            }
+          ],
+          "layer_output_certified_candidate_lanes": 0,
+          "qkv_certified_candidates_by_lane": [
+            742,
+            791,
+            751,
+            798,
+            738,
+            752,
+            769,
+            767
+          ],
+          "qkv_lanes_certified_for_all_candidates": []
+        },
+        {
+          "position": 5,
+          "context": 6,
+          "whole_layer_table_eligible": false,
+          "counterexample": [
+            {
+              "prompt_word": -80,
+              "previous_id": 24,
+              "layer_output": [
+                -58,
+                -12,
+                -54,
+                -10
+              ]
+            },
+            {
+              "prompt_word": 80,
+              "previous_id": 48,
+              "layer_output": [
+                -58,
+                -13,
+                -53,
+                -11
+              ]
+            }
+          ],
+          "layer_output_certified_candidate_lanes": 0,
+          "qkv_certified_candidates_by_lane": [
+            741,
+            791,
+            749,
+            798,
+            733,
+            752,
+            769,
+            767
+          ],
+          "qkv_lanes_certified_for_all_candidates": []
+        },
+        {
+          "position": 6,
+          "context": 7,
+          "whole_layer_table_eligible": false,
+          "counterexample": [
+            {
+              "prompt_word": -80,
+              "previous_id": 24,
+              "layer_output": [
+                -58,
+                -12,
+                -54,
+                -10
+              ]
+            },
+            {
+              "prompt_word": 80,
+              "previous_id": 48,
+              "layer_output": [
+                -58,
+                -13,
+                -53,
+                -11
+              ]
+            }
+          ],
+          "layer_output_certified_candidate_lanes": 0,
+          "qkv_certified_candidates_by_lane": [
+            735,
+            791,
+            744,
+            798,
+            727,
+            752,
+            765,
+            767
+          ],
+          "qkv_lanes_certified_for_all_candidates": []
+        },
+        {
+          "position": 7,
+          "context": 8,
+          "whole_layer_table_eligible": false,
+          "counterexample": [
+            {
+              "prompt_word": -80,
+              "previous_id": 24,
+              "layer_output": [
+                -58,
+                -12,
+                -54,
+                -10
+              ]
+            },
+            {
+              "prompt_word": 80,
+              "previous_id": 48,
+              "layer_output": [
+                -58,
+                -13,
+                -53,
+                -11
+              ]
+            }
+          ],
+          "layer_output_certified_candidate_lanes": 0,
+          "qkv_certified_candidates_by_lane": [
+            730,
+            791,
+            732,
+            797,
+            723,
+            750,
+            760,
+            767
+          ],
+          "qkv_lanes_certified_for_all_candidates": []
+        },
+        {
+          "position": 8,
+          "context": 9,
+          "whole_layer_table_eligible": false,
+          "counterexample": [
+            {
+              "prompt_word": -80,
+              "previous_id": 24,
+              "layer_output": [
+                -58,
+                -12,
+                -54,
+                -10
+              ]
+            },
+            {
+              "prompt_word": 80,
+              "previous_id": 48,
+              "layer_output": [
+                -58,
+                -13,
+                -53,
+                -11
+              ]
+            }
+          ],
+          "layer_output_certified_candidate_lanes": 0,
+          "qkv_certified_candidates_by_lane": [
+            727,
+            791,
+            728,
+            797,
+            717,
+            744,
+            756,
+            767
+          ],
+          "qkv_lanes_certified_for_all_candidates": []
+        },
+        {
+          "position": 9,
+          "context": 10,
+          "whole_layer_table_eligible": false,
+          "counterexample": [
+            {
+              "prompt_word": -80,
+              "previous_id": 24,
+              "layer_output": [
+                -58,
+                -12,
+                -54,
+                -10
+              ]
+            },
+            {
+              "prompt_word": 80,
+              "previous_id": 48,
+              "layer_output": [
+                -58,
+                -13,
+                -53,
+                -11
+              ]
+            }
+          ],
+          "layer_output_certified_candidate_lanes": 0,
+          "qkv_certified_candidates_by_lane": [
+            723,
+            791,
+            721,
+            797,
+            712,
+            743,
+            748,
+            767
+          ],
+          "qkv_lanes_certified_for_all_candidates": []
+        },
+        {
+          "position": 10,
+          "context": 11,
+          "whole_layer_table_eligible": false,
+          "counterexample": [
+            {
+              "prompt_word": -80,
+              "previous_id": 24,
+              "layer_output": [
+                -58,
+                -12,
+                -54,
+                -10
+              ]
+            },
+            {
+              "prompt_word": 80,
+              "previous_id": 48,
+              "layer_output": [
+                -58,
+                -13,
+                -53,
+                -11
+              ]
+            }
+          ],
+          "layer_output_certified_candidate_lanes": 0,
+          "qkv_certified_candidates_by_lane": [
+            714,
+            791,
+            713,
+            796,
+            705,
+            740,
+            745,
+            767
+          ],
+          "qkv_lanes_certified_for_all_candidates": []
+        },
+        {
+          "position": 11,
+          "context": 12,
+          "whole_layer_table_eligible": false,
+          "counterexample": [
+            {
+              "prompt_word": -80,
+              "previous_id": 24,
+              "layer_output": [
+                -58,
+                -12,
+                -54,
+                -10
+              ]
+            },
+            {
+              "prompt_word": 80,
+              "previous_id": 48,
+              "layer_output": [
+                -58,
+                -13,
+                -53,
+                -11
+              ]
+            }
+          ],
+          "layer_output_certified_candidate_lanes": 0,
+          "qkv_certified_candidates_by_lane": [
+            701,
+            789,
+            701,
+            796,
+            698,
+            737,
+            743,
+            767
+          ],
+          "qkv_lanes_certified_for_all_candidates": []
+        },
+        {
+          "position": 12,
+          "context": 13,
+          "whole_layer_table_eligible": false,
+          "counterexample": [
+            {
+              "prompt_word": -80,
+              "previous_id": 24,
+              "layer_output": [
+                -58,
+                -12,
+                -54,
+                -10
+              ]
+            },
+            {
+              "prompt_word": 80,
+              "previous_id": 48,
+              "layer_output": [
+                -58,
+                -13,
+                -53,
+                -11
+              ]
+            }
+          ],
+          "layer_output_certified_candidate_lanes": 0,
+          "qkv_certified_candidates_by_lane": [
+            692,
+            789,
+            691,
+            796,
+            693,
+            734,
+            738,
+            767
+          ],
+          "qkv_lanes_certified_for_all_candidates": []
+        },
+        {
+          "position": 13,
+          "context": 14,
+          "whole_layer_table_eligible": false,
+          "counterexample": [
+            {
+              "prompt_word": -80,
+              "previous_id": 24,
+              "layer_output": [
+                -58,
+                -12,
+                -54,
+                -10
+              ]
+            },
+            {
+              "prompt_word": 80,
+              "previous_id": 48,
+              "layer_output": [
+                -58,
+                -13,
+                -53,
+                -11
+              ]
+            }
+          ],
+          "layer_output_certified_candidate_lanes": 0,
+          "qkv_certified_candidates_by_lane": [
+            680,
+            789,
+            681,
+            796,
+            677,
+            730,
+            728,
+            767
+          ],
+          "qkv_lanes_certified_for_all_candidates": []
+        },
+        {
+          "position": 14,
+          "context": 15,
+          "whole_layer_table_eligible": false,
+          "counterexample": [
+            {
+              "prompt_word": -80,
+              "previous_id": 24,
+              "layer_output": [
+                -58,
+                -12,
+                -54,
+                -10
+              ]
+            },
+            {
+              "prompt_word": 80,
+              "previous_id": 48,
+              "layer_output": [
+                -58,
+                -13,
+                -53,
+                -11
+              ]
+            }
+          ],
+          "layer_output_certified_candidate_lanes": 0,
+          "qkv_certified_candidates_by_lane": [
+            671,
+            789,
+            671,
+            794,
+            662,
+            722,
+            717,
+            766
+          ],
+          "qkv_lanes_certified_for_all_candidates": []
+        },
+        {
+          "position": 15,
+          "context": 16,
+          "whole_layer_table_eligible": false,
+          "counterexample": [
+            {
+              "prompt_word": -80,
+              "previous_id": 24,
+              "layer_output": [
+                -58,
+                -12,
+                -54,
+                -10
+              ]
+            },
+            {
+              "prompt_word": 80,
+              "previous_id": 48,
+              "layer_output": [
+                -58,
+                -13,
+                -53,
+                -11
+              ]
+            }
+          ],
+          "layer_output_certified_candidate_lanes": 0,
+          "qkv_certified_candidates_by_lane": [
+            656,
+            788,
+            653,
+            794,
+            652,
+            720,
+            709,
+            765
+          ],
+          "qkv_lanes_certified_for_all_candidates": []
+        }
+      ]
+    }
+  ]
+}
