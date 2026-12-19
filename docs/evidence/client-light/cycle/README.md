@@ -21,8 +21,8 @@ the independent oracle precede timing; each execution checks the oracle inline.
 pair and 1,546,187 key bytes per party.** This is a generated width-four,
 two-layer fixture. The speedup depends on a property of its quantized
 weights and public bounds. The separate [256-candidate private vocabulary
-benchmark](../vocabulary-radix/#replenished-256-candidate-responses) reached
-0.411 replenished TPS at 11 decisions.
+benchmark](../vocabulary-compact/) reached 0.902 replenished TPS at 16
+decisions with certified head compaction.
 
 `--precompute-layer` checks each pair independently. It bounds the prompt
 projection, both possible feedback values and all prior token histories,

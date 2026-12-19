@@ -1,0 +1,106 @@
+{
+  "schema": "pllm.shared_vocabulary_compaction_quote.v1",
+  "scope": "local public compilation and selector schedule quotes; no material issue or transport",
+  "cases": [
+    {
+      "width": 4,
+      "source_candidates": 256,
+      "retained_candidates": 86,
+      "padded_candidates": 128,
+      "local_compilation_seconds": 0.03906241711229086,
+      "single_opening": {
+        "full": {
+          "comparison_key_bytes_per_party_per_decision": 105060,
+          "selector_exchanges_per_decision": 16,
+          "comparison_lanes_per_decision": 255
+        },
+        "compact": {
+          "comparison_key_bytes_per_party_per_decision": 52324,
+          "selector_exchanges_per_decision": 14,
+          "comparison_lanes_per_decision": 127
+        }
+      },
+      "historical_radix_geometry": {
+        "full": {
+          "comparison_key_bytes_per_party_per_decision": 120360,
+          "selector_exchanges_per_decision": 24,
+          "comparison_lanes_per_decision": 255
+        },
+        "compact": {
+          "comparison_key_bytes_per_party_per_decision": 59944,
+          "selector_exchanges_per_decision": 21,
+          "comparison_lanes_per_decision": 127
+        }
+      }
+    },
+    {
+      "width": 4,
+      "source_candidates": 512,
+      "retained_candidates": 86,
+      "padded_candidates": 128,
+      "local_compilation_seconds": 0.09102550009265542,
+      "single_opening": {
+        "full": {
+          "comparison_key_bytes_per_party_per_decision": 210532,
+          "selector_exchanges_per_decision": 18,
+          "comparison_lanes_per_decision": 511
+        },
+        "compact": {
+          "comparison_key_bytes_per_party_per_decision": 52324,
+          "selector_exchanges_per_decision": 14,
+          "comparison_lanes_per_decision": 127
+        }
+      }
+    },
+    {
+      "width": 4,
+      "source_candidates": 1024,
+      "retained_candidates": 91,
+      "padded_candidates": 128,
+      "local_compilation_seconds": 0.20887433364987373,
+      "single_opening": {
+        "full": {
+          "comparison_key_bytes_per_party_per_decision": 421476,
+          "selector_exchanges_per_decision": 20,
+          "comparison_lanes_per_decision": 1023
+        },
+        "compact": {
+          "comparison_key_bytes_per_party_per_decision": 52324,
+          "selector_exchanges_per_decision": 14,
+          "comparison_lanes_per_decision": 127
+        }
+      }
+    },
+    {
+      "width": 16,
+      "source_candidates": 256,
+      "retained_candidates": 256,
+      "padded_candidates": 256,
+      "local_compilation_seconds": 0.12002320820465684,
+      "single_opening": {
+        "full": {
+          "comparison_key_bytes_per_party_per_decision": 105060,
+          "selector_exchanges_per_decision": 16,
+          "comparison_lanes_per_decision": 255
+        },
+        "compact": {
+          "comparison_key_bytes_per_party_per_decision": 105060,
+          "selector_exchanges_per_decision": 16,
+          "comparison_lanes_per_decision": 255
+        }
+      },
+      "historical_radix_geometry": {
+        "full": {
+          "comparison_key_bytes_per_party_per_decision": 145860,
+          "selector_exchanges_per_decision": 24,
+          "comparison_lanes_per_decision": 255
+        },
+        "compact": {
+          "comparison_key_bytes_per_party_per_decision": 145860,
+          "selector_exchanges_per_decision": 24,
+          "comparison_lanes_per_decision": 255
+        }
+      }
+    }
+  ]
+}

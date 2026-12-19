@@ -95,6 +95,9 @@ responses are covered by `tests/test_shared_vocabulary_cycle.py`.
 
 ## Larger schedules
 
+The [single-opening, compact-head follow-up](../vocabulary-compact/) fits 16
+decisions under the same limits and compares both paths at 11 decisions.
+
 Measured locally at admission only, without issuing material. At 256 candidates
 and 16 decisions, the 2,097,152-byte per-party aggregate key cap rejected both
 radix arms after stock floors: 3,028,788 bytes for radix and 2,970,648 bytes with
