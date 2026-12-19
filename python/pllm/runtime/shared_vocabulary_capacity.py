@@ -13,12 +13,13 @@ from .shared_vocabulary_split import compact_split_comparison_bound
 def capacity_vocabulary_plan(
     plan: VocabularyFeedbackPlan, *, compact_splits: bool = False, packed_values: bool = False,
     indexed_probability: bool = False, boolean_layers: tuple[int, ...] = (),
-    norm_tail_sites: tuple[str, ...] | None = None, carry_mlp: bool = False,
+    norm_tail_sites: tuple[str, ...] | None = None, carry_mlp: bool = False, paired_scores: bool = False,
 ) -> VocabularyFeedbackPlan:
     """Apply requested reductions after decoder and tournament specialization."""
     if not isinstance(plan, VocabularyFeedbackPlan) or not plan.vocabulary.single_opening:
         raise SharedMPCError("vocabulary capacity reductions require single opening")
-    if any(type(flag) is not bool for flag in (compact_splits, packed_values, indexed_probability, carry_mlp)):
+    if any(type(flag) is not bool for flag in (compact_splits, packed_values, indexed_probability, carry_mlp,
+                                               paired_scores)):
         raise SharedMPCError("vocabulary capacity options must be boolean")
     if type(boolean_layers) is not tuple or (boolean_layers and not indexed_probability):
         raise SharedMPCError("Boolean score selectors require indexed probability")
@@ -29,7 +30,13 @@ def capacity_vocabulary_plan(
         plan = replace(plan, vocabulary=replace(plan.vocabulary, split_comparison_bound=bound))
     if carry_mlp:
         plan = carry_mlp_vocabulary_plan(plan)
-    if packed_values or indexed_probability:
+    if paired_scores:
+        from .shared_vocabulary_long import long_vocabulary_plan
+
+        if not boolean_layers:
+            raise SharedMPCError("paired scores require Boolean score layers")
+        plan = long_vocabulary_plan(plan, packed_values=packed_values, boolean_layers=boolean_layers)
+    elif packed_values or indexed_probability:
         plan = key_reduced_vocabulary_plan(
             plan, packed_values=packed_values, indexed_probability=indexed_probability, boolean_layers=boolean_layers,
         )

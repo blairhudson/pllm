@@ -8,7 +8,7 @@ import pytest
 
 from pllm.metrics import shared_indexed_probe
 from pllm.runtime.shared_indexed import IndexedLookup, IndexedLookupSchedule, IndexedPartyInventory, IndexedTableRow
-from pllm.runtime.shared_indexed import issue_indexed_slot
+from pllm.runtime.shared_indexed import IntervalIndexedLookup, issue_indexed_slot
 from pllm.runtime.shared_mpc import (
     ExactSessionAdmission, PartyRuntime, SharedMPCError, ValueOpeningFrame, reconstruct,
 )
@@ -116,6 +116,28 @@ async def test_all_denominators_open_only_indices_and_retire_once(monkeypatch):
         assert parties[0].peer.state.status is SessionStatus.ABORTED
         with pytest.raises(SharedMPCError, match="invalid indexed lookup issuance"):
             issue_indexed_slot(slot, indexed)
+
+
+@pytest.mark.asyncio
+async def test_grouped_interval_columns_keep_row_and_lane_order():
+    long = IndexedTableRow(-2, tuple(range(64)))
+    short = IndexedTableRow(-2, (7, 8, 9, 10))
+    other = IndexedTableRow(-2, tuple(range(63, -1, -1)))
+    slot = IntervalIndexedLookup(
+        "grouped", (2, 3, 4, 1), 1, 1, (long, short, long, long),
+        additional_columns=((other, short, long, other),),
+    )
+    indices = np.arange(24).reshape(slot.shape)
+    indices[:, :, 1] %= 4
+    expected = np.empty(slot.output_shape, dtype=np.int64)
+    for column, rows in enumerate((slot.rows, *slot.additional_columns)):
+        for row, table in enumerate(rows):
+            expected[:, :, row, column] = np.take(table.values, indices[:, :, row, 0])
+    async with _local(slot) as (dealer, parties, _):
+        shares = dealer.split(indices - 2, "indices", scale=1)
+        outputs = await asyncio.gather(*(p.lookup_indexed(s, slot) for p, s in zip(parties, shares, strict=True)))
+        np.testing.assert_array_equal(reconstruct(*outputs).view(np.int64), expected)
+        assert all(p.preprocessing.remaining == 0 for p in parties)
 
 
 @pytest.mark.asyncio

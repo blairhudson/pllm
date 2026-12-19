@@ -32,8 +32,16 @@ def main() -> None:
                         help="use parallel tournament groups for final five levels; requires --single-opening")
     parser.add_argument("--selector-arities", type=int, nargs="+", choices=(2, 4, 8, 16, 32),
                         help="ordered tournament group sizes covering all candidates; requires --single-opening")
+    parser.add_argument("--split-level-indices", type=int, nargs="+",
+                        help="zero-based split levels instead of a prefix; requires --selector-arities")
+    parser.add_argument("--indexed-ranks", action="store_true",
+                        help="look up exact group winners by loss count; requires --selector-arities")
+    parser.add_argument("--affine-moves", action="store_true",
+                        help="recover omitted winner weights from group totals; requires --selector-arities")
     parser.add_argument("--split-selector-levels", type=int, default=0,
                         help="use packed split-byte comparisons on first N levels; requires --single-opening")
+    parser.add_argument("--boolean-selector-levels", type=int, default=0,
+                        help="replace first N binary split levels with Boolean carry comparisons")
     parser.add_argument("--packed-split-two-exchange", action="store_true",
                         help="use two exchanges per split comparison; requires --split-selector-levels > 0")
     parser.add_argument("--compact-splits", action="store_true",
@@ -44,14 +52,20 @@ def main() -> None:
                         help="index exact serial probability vectors; requires --interval-decoder")
     parser.add_argument("--boolean-layers", type=int, nargs="+", default=(),
                         help="zero-based layers using Boolean score selectors; requires --indexed-probability")
+    parser.add_argument("--paired-scores", action="store_true",
+                        help="use paired score selectors in --boolean-layers")
     parser.add_argument("--norm-tail-sites", nargs="+", choices=("pre", "post", "both", "none"),
                         help="joint RMSNorm tail sites per layer; requires --fused-decoder")
+    parser.add_argument("--ranked-norm-tails", action="store_true",
+                        help="rank exact RMSNorm corrections at every norm; requires --fused-decoder")
     parser.add_argument("--carry-mlp", action="store_true",
                         help="use exact carry circuits for eligible batched folded gates")
     parser.add_argument("--step-exchange-target", type=int,
                         help="minimize transformed keys under an exchange limit for every decision")
     parser.add_argument("--stream-refill", action="store_true",
                         help="pipeline offline delivery in the transformed arm; requires --single-opening")
+    parser.add_argument("--seeded-refill", action="store_true",
+                        help="use seeded shares in streamed dealer frames; requires --stream-refill")
     parser.add_argument("--transformed-only", action="store_true",
                         help="skip original WAN arm; still verify against its integer oracle")
     args = parser.parse_args()

@@ -75,6 +75,25 @@ class _Comparison:
         self.greater = np.concatenate((greater, self.greater[..., width:]), axis=-1)
         self.equal = np.concatenate((products[..., 1], self.equal[..., width:]), axis=-1)
 
+    @classmethod
+    def paired(cls, private: np.ndarray, public: np.ndarray, products: np.ndarray, party: int) -> _Comparison:
+        """Reuse each private two-bit product across all public comparisons."""
+        width = 2 * products.shape[-1]
+        low, high = private[..., :width:2], private[..., 1:width:2]
+        one = np.uint8(party == 0)
+        equal = np.stack((one ^ low ^ high ^ products, low ^ products, high ^ products, products), axis=-1)
+        greater = np.stack((low ^ high ^ products, high, products, np.zeros_like(products)), axis=-1)
+        words = (public[..., :width:2] | (public[..., 1:width:2] << 1))[..., None]
+        pairs = cls(
+            np.take_along_axis(greater, words, axis=-1)[..., 0],
+            np.take_along_axis(equal, words, axis=-1)[..., 0],
+        )
+        if width != public.shape[-1]:
+            last = cls.start(private[..., width:], public[..., width:], party)
+            pairs.greater = np.concatenate((pairs.greater, last.greater), axis=-1)
+            pairs.equal = np.concatenate((pairs.equal, last.equal), axis=-1)
+        return pairs
+
 
 @dataclass(frozen=True, slots=True)
 class BooleanScoreSelectors:
@@ -83,10 +102,11 @@ class BooleanScoreSelectors:
     bits: int
     low_bits: int
     thresholds: tuple[int, ...]
+    paired_high: bool = field(default=False, kw_only=True)
     gate_counts: tuple[int, ...] = field(init=False)
 
     def __post_init__(self) -> None:
-        if not 1 <= self.low_bits < self.bits or not self.thresholds:
+        if not 1 <= self.low_bits < self.bits or not self.thresholds or type(self.paired_high) is not bool:
             raise SharedMPCError("score Boolean comparator has invalid geometry")
         low_mask = (1 << self.low_bits) - 1
         residue = self.thresholds[0] & low_mask
@@ -96,8 +116,10 @@ class BooleanScoreSelectors:
         query_count = len(self.thresholds) + 1
         counts = []
         while lower > 1 or upper > 1:
-            # Two ANDs per merged pair, with two lower and query_count upper comparisons.
-            counts.append(2 * (2 * (lower // 2) + query_count * (upper // 2)))
+            # The first upper merge can share one AND per private pair across
+            # every public query. All remaining merges use two ANDs per pair.
+            upper_cost = upper // 2 * (1 if self.paired_high and not counts else 2 * query_count)
+            counts.append(4 * (lower // 2) + upper_cost)
             lower, upper = (lower + 1) // 2, (upper + 1) // 2
         counts.append(query_count)
         object.__setattr__(self, "gate_counts", tuple(counts))
@@ -168,9 +190,20 @@ class BooleanScoreSelectors:
         # All score thresholds are congruent modulo 2**low_bits. Evaluate
         # one lower group for y, one for every shifted query collectively.
         lower = _Comparison.start(mask[..., :self.low_bits], _bits(queries[:, :2], self.low_bits), party)
-        upper = _Comparison.start(mask[..., self.low_bits:],
-                                  _bits(queries >> self.low_bits, self.bits - self.low_bits), party)
+        high = mask[..., self.low_bits:]
+        public_high = _bits(queries >> self.low_bits, self.bits - self.low_bits)
         rounds = iter(self.opening_chunks(lanes, max_opening_bits))
+        paired_width = high.shape[-1] // 2
+        if self.paired_high and paired_width:
+            width = paired_width * 2
+            low_operands = (lower.operands(),) if lower.wide else ()
+            product = await multiply((*low_operands, (high[..., :width:2], high[..., 1:width:2])), next(rounds))
+            if low_operands:
+                shape = low_operands[0][0].shape
+                lower.merge(product[:, :-paired_width].reshape(shape))
+            upper = _Comparison.paired(high, public_high, product[:, None, -paired_width:], party)
+        else:
+            upper = _Comparison.start(high, public_high, party)
         while lower.wide or upper.wide:
             states = tuple(state for state in (lower, upper) if state.wide)
             operands = tuple(state.operands() for state in states)

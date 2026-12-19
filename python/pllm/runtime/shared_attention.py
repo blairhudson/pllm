@@ -132,14 +132,19 @@ def _validate_score_method(method: str) -> None:
 _FEEDBACK_ENCODINGS = {"packed_feedback": "packed_point", "boolean_feedback": "boolean_selectors"}
 SCORE_FUSION_ENCODINGS = ("interval", *_FEEDBACK_ENCODINGS.values(), *_FEEDBACK_ENCODINGS)
 _SERIAL_BOOLEAN_ENCODING = "boolean_serial"
+_SERIAL_PAIRED_ENCODING = "boolean_paired_serial"
+_SERIAL_SCORE_ENCODINGS = {
+    _SERIAL_BOOLEAN_ENCODING: "boolean_selectors",
+    _SERIAL_PAIRED_ENCODING: "boolean_paired_selectors",
+}
 
 
 def _validate_probability_method(method: str, reciprocal_method: str, score_method: str, encoding: str) -> None:
-    if (encoding not in ("interval", *_FEEDBACK_ENCODINGS.values())
+    if (encoding not in ("interval", *_FEEDBACK_ENCODINGS.values(), "boolean_paired_selectors")
             or (encoding != "interval" and score_method != "fusion")):
         raise SharedMPCError("score fusion encoding requires a supported fusion method")
     indexed = method in ("indexed_vector", "serial_indexed")
-    if encoding == "boolean_selectors" and not indexed:
+    if encoding in _SERIAL_SCORE_ENCODINGS.values() and not indexed:
         raise SharedMPCError("Boolean score selectors require indexed probability")
     if method not in ("floor", "indexed_vector", "serial_indexed") or (
         indexed and (reciprocal_method != "indexed" or score_method != "fusion")
@@ -750,8 +755,8 @@ class SharedKVAttentionPlan:
 
     def score_encoding_for(self, key_tokens: int) -> str:
         """Use the interval format on the initial serial row or prefix pair."""
-        if self.score_fusion_encoding == _SERIAL_BOOLEAN_ENCODING and self.probability_method == "serial_indexed":
-            return "interval" if key_tokens == 1 else "boolean_selectors"
+        if self.score_fusion_encoding in _SERIAL_SCORE_ENCODINGS and self.probability_method == "serial_indexed":
+            return "interval" if key_tokens == 1 else _SERIAL_SCORE_ENCODINGS[self.score_fusion_encoding]
         if self.score_fusion_encoding in _FEEDBACK_ENCODINGS:
             return "interval" if key_tokens == 2 else _FEEDBACK_ENCODINGS[self.score_fusion_encoding]
         return self.score_fusion_encoding

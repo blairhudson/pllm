@@ -8,6 +8,8 @@ from functools import lru_cache
 from math import prod
 from typing import Literal
 
+import numpy as np
+
 from .shared_indexed import (
     IndexedLookup, IndexedTableRow, IntervalIndexedLookup, IntervalOnlyTableRow, _MAX_INTERVAL_TABLE_WORDS,
 )
@@ -17,18 +19,22 @@ from .shared_score_fusion_interval import MAX_INTERVAL_BITS
 
 RMSNormLookupMethod = Literal[
     "inverse_dense", "inverse_interval", "square_inverse_interval", "inverse_mean_interval",
-    "inverse_auto_interval", "square_inverse_tail_interval",
+    "inverse_auto_interval", "square_inverse_tail_interval", "square_inverse_ranked_tail_interval",
 ]
 
 _METHODS = (
     "inverse_dense", "inverse_interval", "square_inverse_interval", "inverse_mean_interval",
-    "inverse_auto_interval", "square_inverse_tail_interval",
+    "inverse_auto_interval", "square_inverse_tail_interval", "square_inverse_ranked_tail_interval",
 )
 _MAX_TABLE_VALUES = 1024
 
 
 def uses_square_lookup(method: RMSNormLookupMethod | None) -> bool:
-    return method in ("square_inverse_interval", "square_inverse_tail_interval")
+    return method == "square_inverse_interval" or uses_joint_tail_lookup(method)
+
+
+def uses_joint_tail_lookup(method: RMSNormLookupMethod | None) -> bool:
+    return method in ("square_inverse_tail_interval", "square_inverse_ranked_tail_interval")
 
 
 def check_norm_lookup_method(method: RMSNormLookupMethod | None, *, staircase: bool) -> None:
@@ -74,7 +80,7 @@ class _NormLookups:
                 values.append(current)
             inverse = slot("staircase_lookup", 0, tuple(values), prod(shape[:-1]))
         tail = None
-        if method == "square_inverse_tail_interval":
+        if uses_joint_tail_lookup(method):
             # The inverse is piecewise constant. Every plateau lies between
             # the minimum and maximum of its first value and successive deltas.
             current = last - sum(differences)
@@ -83,7 +89,26 @@ class _NormLookups:
                 current += delta
                 low, high = min(low, current), max(high, current)
             tail = _NormTailLookup.compile(shape, scale, signed_bound, low, high, weight, prefix)
+            if method == "square_inverse_ranked_tail_interval":
+                assert isinstance(square, IntervalIndexedLookup)
+                square, tail = tail.rank_square(square)
         return cls(square, inverse, tail)
+
+    async def evaluate_square(
+        self, party: SharedComputeParty, value: SharedTensor,
+    ) -> tuple[SharedTensor, SharedTensor | None]:
+        assert self.square is not None
+        if self.square.output_shape == self.square.shape:
+            return await _evaluate_norm_lookup(party, value, self.square), None
+        packed = SharedTensor(value.session_id, value.tensor_id, value.party,
+                              value.values.reshape(self.square.shape), value.scale)
+        result = await party.lookup_indexed(packed, self.square)
+        square, rank = (
+            SharedTensor(result.session_id, f"{result.tensor_id}.{name}", result.party,
+                         np.ascontiguousarray(result.values[..., column].reshape(value.shape)), result.scale)
+            for column, name in enumerate(("square", "rank"))
+        )
+        return square, rank
 
 
 @lru_cache(maxsize=32)
@@ -99,10 +124,24 @@ def _tail_row(scale: int, bound: int, low: int, high: int, weight: int) -> tuple
     return linear, IntervalOnlyTableRow(-bound, values)
 
 
+@lru_cache(maxsize=32)
+def _ranked_tail_rows(
+    row: IndexedTableRow, stride: int,
+) -> tuple[IndexedTableRow, IndexedTableRow, int]:
+    # Two inputs are interchangeable in the tail exactly when their correction
+    # words agree at every admitted inverse. Keep x itself for the linear term.
+    profiles = tuple(row.values[offset::stride] for offset in range(stride))
+    unique = tuple(dict.fromkeys(profiles))
+    ranks = {profile: rank for rank, profile in enumerate(unique)}
+    values = tuple(word for inverse_block in zip(*unique, strict=True) for word in inverse_block)
+    table_type = IntervalOnlyTableRow if len(values) > 1 else IndexedTableRow
+    return IndexedTableRow(row.origin, tuple(ranks[profile] for profile in profiles)), table_type(0, values), len(ranks)
+
+
 @dataclass(frozen=True, slots=True)
 class _NormTailLookup:
     slot: IntervalIndexedLookup
-    stride: int
+    stride: int | tuple[int, ...]
     inverse_origin: int
     linear: tuple[int, ...]
 
@@ -124,13 +163,37 @@ class _NormTailLookup:
         )
         return cls(slot, stride, low, linear)
 
-    async def run(self, party: SharedComputeParty, value: SharedTensor, inverse: SharedTensor) -> SharedTensor:
+    def rank_square(self, square: IntervalIndexedLookup) -> tuple[IntervalIndexedLookup, _NormTailLookup]:
+        assert isinstance(self.stride, int)
+        ranks, rows, strides = zip(
+            *(_ranked_tail_rows(row, self.stride) for row in self.slot.rows), strict=True,
+        )
+        square = IntervalIndexedLookup(
+            square.operation_id, self.slot.shape, square.input_scale, square.output_scale,
+            square.rows * self.slot.shape[2], additional_columns=(ranks,),
+        )
+        tail = IntervalIndexedLookup(
+            self.slot.operation_id, self.slot.shape, self.slot.input_scale, self.slot.output_scale, rows,
+        )
+        return square, _NormTailLookup(tail, strides, self.inverse_origin, self.linear)
+
+    async def run(
+        self, party: SharedComputeParty, value: SharedTensor, inverse: SharedTensor,
+        rank: SharedTensor | None = None,
+    ) -> SharedTensor:
         runtime = party.runtime
         base = self.slot.operation_id
         offset = runtime.add_public(inverse, -self.inverse_origin, f"{base}.offset")
-        upper = runtime.mul_public(offset, self.stride, f"{base}.upper")
-        upper = runtime.broadcast_last(upper, value.shape[-1], f"{base}.broadcast")
-        index = runtime.add(value, upper, f"{base}.index")
+        if rank is None:
+            assert isinstance(self.stride, int)
+            upper = runtime.mul_public(offset, self.stride, f"{base}.upper")
+            upper = runtime.broadcast_last(upper, value.shape[-1], f"{base}.broadcast")
+            index = runtime.add(value, upper, f"{base}.index")
+        else:
+            assert isinstance(self.stride, tuple)
+            upper = runtime.broadcast_last(offset, value.shape[-1], f"{base}.broadcast")
+            upper = runtime.mul_public_tensor(upper, self.stride, f"{base}.upper")
+            index = runtime.add(rank, upper, f"{base}.index")
         result = await _evaluate_norm_lookup(party, index, self.slot)
         linear = runtime.mul_public_tensor(value, self.linear, f"{base}.linear")
         return runtime.add(result, linear, f"{base}.weighted")

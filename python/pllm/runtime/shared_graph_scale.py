@@ -160,7 +160,7 @@ def _quote_wide_graph(
                 short.append(slot)
                 continue
             costs.append((slot.operation_id, cost))
-        costs.extend((s.operation_id, _Cost(s.elements, s.key_bytes, s.body_bytes, s.exchanges, s.elements))
+        costs.extend((s.operation_id, _Cost(s.opened_elements, s.key_bytes, s.body_bytes, s.exchanges, s.opened_elements))
                      for s in lookups)
         fixed.append(costs)
 
@@ -278,7 +278,7 @@ def _single_opening_vocabulary_quote(plan, continuation_exchange_limit, step_exc
         openings = (
             *((name, shape, False) for name, shape, _ in floors),
             *((slot.operation_id, slot.active_shape if isinstance(slot, ScoreFloorFusion) else slot.shape, False)
-              for slot in lookups),
+              for slot in lookups if slot.opened_elements),
             *((name, shape, True) for name, shape in products.items()),
         )
         for name, shape, multiply in openings:

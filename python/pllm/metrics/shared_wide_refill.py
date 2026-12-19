@@ -14,8 +14,10 @@ from time import perf_counter
 
 from pllm.deployment.wan import BENCHMARK_WAN
 from pllm.runtime.shared_adaptive import ADAPTIVE_BODY_LIMIT
-from pllm.runtime.shared_compact_prep import ReadyPrepBytes, _Layout, _record, _record_cursor
-from pllm.runtime.shared_cycle_wide import _DENSE_PACKED, _decode_wide_body, _encode_wide_body
+from pllm.runtime.shared_compact_prep import CompactPrepFormat, ReadyPrepBytes, _Layout, _record, _record_cursor
+from pllm.runtime.shared_cycle_wide import (
+    _DENSE_PACKED, _SEEDED_PACKED, _decode_wide_body, _encode_seeded_wide_bodies, _encode_wide_body,
+)
 from pllm.runtime.shared_dpf_native import native_point_preparation
 from pllm.runtime.shared_mpc import ExactSessionAdmission, ExactSessionSlot, SharedMPCError
 from pllm.runtime.shared_wide import WidePreprocessingInventory
@@ -36,6 +38,7 @@ class _Frame:
     slots: tuple[ExactSessionSlot, ...]
     capacity: int
     budget: int
+    encoding: CompactPrepFormat
     record: bytes
     stock: ExactSessionAdmission | None = None
 
@@ -43,33 +46,46 @@ class _Frame:
 class _DealerStream:
     """Encode already issued material without retaining a second dense packet."""
 
-    def __init__(self, publish, stopped, lookups):
+    def __init__(self, publish, stopped, lookups, *, seeded=False):
         self.publish = publish
         self.stopped = stopped
         self.lookups = lookups
+        self.seeded = seeded
         self.admission = None
         self.step = self.slots = self.triples = self.body_bytes = 0
 
-    def _emit(self, inventories, bodies, slots, triples, budget, *, final=False):
+    def _emit(self, inventories, slots, triples, budget, *, final_bodies=None):
         if self.stopped.is_set():
             raise SharedMPCError("streamed refill was cancelled")
         admission = self.admission
-        raw_bytes = len(bodies[0])
-        if raw_bytes != len(bodies[1]):
-            raise SharedMPCError("streamed wide parties encoded unequal bodies")
-        self.body_bytes += raw_bytes
-        maximum = admission.per_party_material_body_bytes + (self.lookups.body_bytes if self.lookups else 0)
-        if not self.body_bytes <= maximum <= ADAPTIVE_BODY_LIMIT or (final and self.body_bytes != maximum):
-            raise SharedMPCError("streamed wide body differs from admission")
+        final = final_bodies is not None
         binding = hashlib.sha256(
             b"pllm/shared-cycle-wide-stream/v1\0" + bytes.fromhex(admission.schedule_digest)
             + admission.session_id.encode() + self.step.to_bytes(4, "little") + bytes((final,)),
         ).digest()
         layout = _Layout(admission, triples, binding)
+        compact = _encode_seeded_wide_bodies(inventories, layout, slots) if self.seeded and not final else None
+        if compact is None:
+            encoding = _DENSE_PACKED
+            bodies = final_bodies if final else tuple(
+                _encode_wide_body(inventory, slots, triples, consume=False)[0] for inventory in inventories
+            )
+            logical_bytes = len(bodies[0])
+            if logical_bytes != len(bodies[1]):
+                raise SharedMPCError("streamed wide parties encoded unequal bodies")
+        else:
+            encoding = _SEEDED_PACKED
+            bodies, logical_bytes = compact
+            if any(len(body) > logical_bytes for body in bodies):
+                raise SharedMPCError("seeded wide wire body exceeds its logical material size")
+        self.body_bytes += logical_bytes
+        maximum = admission.per_party_material_body_bytes + (self.lookups.body_bytes if self.lookups else 0)
+        if not self.body_bytes <= maximum <= ADAPTIVE_BODY_LIMIT or (final and self.body_bytes != maximum):
+            raise SharedMPCError("streamed wide body differs from admission")
         self.publish(tuple(
             _Frame(
-                self.step, layout, slots, inventory.capacity, budget,
-                _record(layout, inventory.party, _DENSE_PACKED, body),
+                self.step, layout, slots, inventory.capacity, budget, encoding,
+                _record(layout, inventory.party, encoding, body),
                 inventory.exact_admission if final else None,
             )
             for inventory, body in zip(inventories, bodies, strict=True)
@@ -89,10 +105,9 @@ class _DealerStream:
         if names != tuple(right._triples)[self.triples:]:
             raise SharedMPCError("streamed wide parties have unequal triple schedules")
         triples = tuple((name, left._triples[name].shape) for name in names)
-        bodies = tuple(
-            _encode_wide_body(inventory, admitted_slots, triples, consume=False)[0] for inventory in inventories
-        )
-        self._emit(inventories, bodies, admitted_slots, triples, budget)
+        if any(right._triples[name].shape != shape for name, shape in triples):
+            raise SharedMPCError("streamed wide parties have unequal triple shapes")
+        self._emit(inventories, admitted_slots, triples, budget)
         self.slots += len(slots)
         self.triples += len(triples)
         self.step += 1
@@ -106,7 +121,7 @@ class _DealerStream:
                 or any(len(holder._triples) != self.triples for holder in issued.inventories)):
             raise SharedMPCError("streamed wide material is incomplete")
         bodies = self.lookups.encode(admission) if self.lookups else (bytearray(), bytearray())
-        self._emit(issued.inventories, bodies, (), (), issued.dealer.opened_element_budget, final=True)
+        self._emit(issued.inventories, (), (), issued.dealer.opened_element_budget, final_bodies=bodies)
 
 
 class _HolderStream:
@@ -125,14 +140,17 @@ class _HolderStream:
         if frame.step != self.step or not hmac.compare_digest(received, frame.record):
             raise SharedMPCError("streamed preparation delivery changed or reordered a record")
         layout = frame.layout
-        cursor = _record_cursor(received, layout, self.party, _DENSE_PACKED)
+        cursor = _record_cursor(received, layout, self.party, frame.encoding)
         if self.inventory is None:
             self.inventory = WidePreprocessingInventory(layout.admission, self.party, capacity=frame.capacity)
         elif self.inventory.wide_admission != layout.admission:
             raise SharedMPCError("streamed preparation record belongs to another admission")
         current = self.footprint
         if frame.stock is None:
-            added, discarded = _decode_wide_body(cursor, self.inventory, frame.slots, layout.triples, frame.budget)
+            added, discarded = _decode_wide_body(
+                cursor, self.inventory, frame.slots, layout.triples, frame.budget,
+                seeded_layout=layout if frame.encoding.seeded else None,
+            )
             self.discarded += discarded
             self.footprint = ReadyPrepBytes(
                 current.array_bytes + added.array_bytes,
@@ -162,13 +180,17 @@ class _HolderStream:
             self.inventory.cancel()
 
 
-async def stream_wide_refill(link, issue, *, lookups=None, native_threads=0):
+async def stream_wide_refill(link, issue, *, lookups=None, native_threads=0, seeded=False):
     """Issue, transfer and expand concurrently inside an idle stock refill.
 
     ``issue(on_delivery_step)`` must call the wide dealer with its delivery
     hook and return ``(issued, steps)``. No holder inventory leaves this helper
     before both exact byte transfers, material and WAN accounting have passed.
+    ``seeded=True`` opts trusted local dealer frames into seeded share
+    delivery while charging the full expanded logical material as before.
     """
+    if type(seeded) is not bool:
+        raise SharedMPCError("seeded wide refill flag must be Boolean")
     began = perf_counter()
     loop = asyncio.get_running_loop()
     stopped = Event()
@@ -188,7 +210,7 @@ async def stream_wide_refill(link, issue, *, lookups=None, native_threads=0):
                 queue.put_nowait(frame)
                 receive.put_nowait(frame)
 
-    dealer = _DealerStream(lambda frames: loop.call_soon_threadsafe(enqueue, frames), stopped, lookups)
+    dealer = _DealerStream(lambda frames: loop.call_soon_threadsafe(enqueue, frames), stopped, lookups, seeded=seeded)
 
     def issue_frames():
         started = perf_counter()
@@ -219,6 +241,8 @@ async def stream_wide_refill(link, issue, *, lookups=None, native_threads=0):
                 step=frame.step, final=frame.stock is not None, encoded_bytes=encoded,
                 tcp_stream_bytes=encoded + _TCP_FRAME_BYTES, arrived_seconds=arrived,
             ))
+            if seeded:
+                transfers[-1]["encoding"] = "seeded" if frame.encoding.seeded else "dense"
             if frame.stock is not None:
                 return dict(
                     destination=role, encoded_bytes=sum(item["encoded_bytes"] for item in transfers),
@@ -261,11 +285,14 @@ async def stream_wide_refill(link, issue, *, lookups=None, native_threads=0):
             expected = {f"anchor->{row['destination']}": row["tcp_stream_bytes"] for row in transfers}
             if sample["directed_stream_bytes"] != expected:
                 raise SharedMPCError("streamed dealer TCP meter disagrees with both recipients")
+        delivery = dict(
+            seconds=max(row["seconds"] for row in transfers) - ready_at, first_frame_ready_seconds=ready_at,
+            dealer_role="anchor", transfers=transfers, wan=sample, mode="streamed",
+        )
+        if seeded:
+            delivery["encoding"] = "seeded"
         result = (
-            admission, tuple(holder.inventory for holder in holders), steps, issue_seconds,
-            dict(seconds=max(row["seconds"] for row in transfers) - ready_at, first_frame_ready_seconds=ready_at,
-                 dealer_role="anchor",
-                 transfers=transfers, wan=sample, mode="streamed"),
+            admission, tuple(holder.inventory for holder in holders), steps, issue_seconds, delivery,
             tuple(holder.footprint for holder in holders), tuple(holder.expansion_seconds for holder in holders),
         )
         complete = True

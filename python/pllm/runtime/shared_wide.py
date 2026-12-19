@@ -24,6 +24,7 @@ from .shared_arithmetic_fss import (
     ArithmeticFssInventory,
     _MAX_TABLE_BYTES,
 )
+from .shared_boolean_comparison import BooleanComparisonInventory
 from .shared_compact_fss import (
     ArithmeticComparisons,
     WIDE_ARITHMETIC_BITS,
@@ -176,6 +177,19 @@ class WidePreprocessingInventory(ArithmeticFssInventory):
         }
         self._wide_masks: dict[str, _WideMask] = {}
         self._in_flight: dict[str, _WideMask] = {}
+        self.boolean_comparisons: BooleanComparisonInventory | None = None
+
+    def _bind_boolean_comparisons(self, source: BooleanComparisonInventory) -> None:
+        with self._lock:
+            admission = self.exact_admission
+            if (
+                self._cancelled or self.boolean_comparisons is not None or admission is None
+                or (source.session_id, source.party) != (self.session_id, self.party)
+                or (source.graph_digest, source.schedule_digest) != (admission.graph_digest, admission.schedule_digest)
+            ):
+                raise SharedMPCError("Boolean carry comparison material differs from party admission")
+            self.capacity += source.remaining
+            self.boolean_comparisons = source
 
     def _require_space(self, operation_id: str) -> None:
         if self.exact_admission is not None or operation_id in self._wide_masks:
@@ -241,7 +255,8 @@ class WidePreprocessingInventory(ArithmeticFssInventory):
 
     @property
     def remaining(self) -> int:
-        return super().remaining + len(self._wide_masks)
+        boolean = self.boolean_comparisons.remaining if self.boolean_comparisons is not None else 0
+        return super().remaining + len(self._wide_masks) + boolean
 
     def _require_wide(self, operation_id: str, shape: tuple[int, ...], bits: int) -> _WideMask:
         mask = self._wide_masks.get(operation_id)
@@ -273,6 +288,8 @@ class WidePreprocessingInventory(ArithmeticFssInventory):
 
     def cancel(self) -> None:
         with self._lock:
+            if self.boolean_comparisons is not None:
+                self.boolean_comparisons.cancel()
             for masks in (self._wide_masks, self._in_flight):
                 for mask in masks.values():
                     mask.cancel()

@@ -10,6 +10,11 @@ from .shared_mpc import SharedTensor
 from .shared_party import SharedComputeParty
 
 
+def complete_vocabulary_weights(prefix: np.ndarray, mass: np.ndarray | np.uint64) -> np.ndarray:
+    """Restore an omitted last weight from the public or secret total mass."""
+    return np.concatenate((prefix, mass - prefix.sum(axis=-1, keepdims=True)), axis=-1)
+
+
 @dataclass(frozen=True, slots=True)
 class VocabularyMoveLayout:
     candidates: int
@@ -79,9 +84,6 @@ class CompressedVocabularyMoves:
         operand = SharedTensor(runtime.session_id, f"{operation}.delta", runtime.party, delta, 1)
         return (await self.party.multiply(expanded, operand, operation)).values
 
-    def _complete(self, prefix: np.ndarray, mass: np.ndarray | np.uint64) -> np.ndarray:
-        return np.concatenate((prefix, mass - prefix.sum(axis=1, keepdims=True)), axis=1)
-
     def _project(self, weights: np.ndarray) -> np.ndarray:
         # Project public fields separately so even wide tables need no packed copy.
         return np.concatenate([
@@ -104,7 +106,7 @@ class CompressedVocabularyMoves:
         assert records is not None
         if fields:
             if not self.fields:
-                records = self._project(self._complete(records, self.one))
+                records = self._project(complete_vocabulary_weights(records, self.one))
             self.fields = True
             base = records[::2]
             delta = records[1::2] - base
@@ -131,13 +133,13 @@ class CompressedVocabularyMoves:
         records = self.records
         assert records is not None
         if self.bottom is None:
-            return records if self.fields else self._project(self._complete(records, self.one))
+            return records if self.fields else self._project(complete_vocabulary_weights(records, self.one))
         # Join upper-band block weights with lower-band winner prefixes. Each
         # block's missing last weight is its mass minus its other weights.
-        masses = self._complete(records, self.one).T
+        masses = complete_vocabulary_weights(records, self.one).T
         runtime = self.party.runtime
         join = f"{operation}.join.move"
         choice = SharedTensor(runtime.session_id, f"{join}.choice", runtime.party, masses, 1)
         weighted = await self._multiply(choice, self.bottom, join)
-        weights = self._complete(weighted, masses)
+        weights = complete_vocabulary_weights(weighted, masses)
         return self._project(weights.reshape(1, -1))

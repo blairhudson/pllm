@@ -5,10 +5,12 @@ from math import prod
 
 import numpy as np
 
+from .shared_indexed import IndexedLookup, IndexedTableRow
 from .shared_mpc import SharedMPCError, SharedTensor, ring_opening_payload_bytes
 from .shared_output import TokenShare
 from .shared_vocabulary import PrivateVocabularyPlan, VocabularySelection
 from .shared_vocabulary_feedback import VocabularyFeedbackPlan
+from .shared_vocabulary_moves import complete_vocabulary_weights
 
 
 @dataclass(frozen=True, slots=True)
@@ -36,12 +38,21 @@ class _Level:
     def rank(self) -> tuple[str, tuple[int, int], int]:
         return f"{self.name}.rank", (self.groups, self.arity - 1), (self.arity - 1).bit_length()
 
-    def move_shape(self, compact: bool, record_width: int) -> tuple[int, int]:
+    @property
+    def rank_lookup(self) -> IndexedLookup:
+        name, shape, _ = self.rank
+        # A loss count is in [0, arity - 1], before the floor's subtraction
+        # of one. The only winning count is zero.
+        row = IndexedTableRow(0, (1,) + (0,) * (self.arity - 1))
+        lanes = prod(shape)
+        return IndexedLookup(name, (1, 1, lanes, 1), 1, 1, (row,) * lanes)
+
+    def move_shape(self, compact: bool, record_width: int, *, affine: bool) -> tuple[int, int]:
         alternatives = self.arity - 1
         score_words = alternatives * int(not self.final)
         if self.span == 1:
             return self.groups, score_words
-        record_words = self.arity * self.span if compact else alternatives * record_width
+        record_words = self.arity * (self.span - int(affine)) if compact else alternatives * record_width
         return self.groups, score_words + record_words
 
 
@@ -50,17 +61,23 @@ class MixedArityVocabularyPlan(PrivateVocabularyPlan):
     """Select across adjacent groups without opening scores, ranks or winners.
 
     One batched signed-difference floor produces all pair outcomes in a group.
-    A short signed floor on each non-last lane's loss count minus one selects
-    the unique unbeaten lane; the remaining indicator is affine. Binary
-    groups use their comparison directly. Groups preserve stock first-row tie
-    semantics, including repeated original IDs in an ordered roster.
+    A short signed floor or fixed-round indexed lookup selects the unique
+    unbeaten lane; its last indicator is affine. Binary groups use their
+    comparison directly. Explicit split indices may select non-prefix stages.
+    Affine moves carry one fewer word per compact record and can project the
+    final child records before moving them when fewer words need opening.
+    Groups preserve first-row ties, including repeated original IDs.
     """
 
     arities: tuple[int, ...] = ()
+    split_level_indices: tuple[int, ...] | None = None
+    indexed_ranks: bool = False
+    affine_moves: bool = False
 
     def __post_init__(self) -> None:
         PrivateVocabularyPlan.__post_init__(self)
-        if not self.single_opening or self.compressed_moves or self.parallel_winner_moves:
+        if (not self.single_opening or self.compressed_moves or self.parallel_winner_moves
+                or self.boolean_selector_levels):
             raise SharedMPCError("mixed arity requires the wide selector and ordinary record moves")
         arities = self.arities
         if (
@@ -70,9 +87,25 @@ class MixedArityVocabularyPlan(PrivateVocabularyPlan):
             or self.split_selector_levels > len(arities)
         ):
             raise SharedMPCError("mixed arity must cover the ordered roster with a bounded split prefix")
+        indices = self.split_level_indices
+        if indices is not None and (
+            type(indices) is not tuple or len(indices) != self.split_selector_levels
+            or any(type(i) is not int or not 0 <= i < len(arities) for i in indices)
+            or any(left >= right for left, right in zip(indices, indices[1:]))
+        ):
+            raise SharedMPCError("mixed-arity split stages must be distinct ordered level indices")
+        if type(self.indexed_ranks) is not bool or type(self.affine_moves) is not bool:
+            raise SharedMPCError("mixed-arity rank and affine move options must be boolean")
 
     def graph_fields(self) -> dict:
-        return PrivateVocabularyPlan.graph_fields(self) | {"arity_rank_tournament": self.arities}
+        graph = PrivateVocabularyPlan.graph_fields(self) | {"arity_rank_tournament": self.arities}
+        if self.split_level_indices is not None:
+            graph["arity_split_levels"] = self.split_level_indices
+        if self.indexed_ranks:
+            graph["arity_rank_lookup"] = True
+        if self.affine_moves:
+            graph["arity_affine_moves"] = True
+        return graph
 
     def _levels(self, operation: str) -> tuple[_Level, ...]:
         if not isinstance(operation, str) or not operation or len(operation.encode()) > 96:
@@ -80,23 +113,45 @@ class MixedArityVocabularyPlan(PrivateVocabularyPlan):
         span = 1
         levels = []
         for index, arity in enumerate(self.arities):
+            # The stock width chooses by split position; an explicit layout
+            # assigns split encodings independently of execution order.
+            split_position = index
+            if self.split_level_indices is not None:
+                split_position = 0 if index in self.split_level_indices else self.split_selector_levels
             levels.append(_Level(f"{operation}.{index}", self.candidates // span, arity, span,
-                                 self._comparison_bits(index)))
+                                 self._comparison_bits(split_position)))
             span *= arity
         return tuple(levels)
 
     def _comparison_geometry(self, operation: str) -> list[tuple[str, tuple[int, int], int]]:
-        # Keep this geometry separate from rank floors: the inherited split
-        # prefix and wide sign-mask preflight apply to pair comparisons only.
-        return [level.compare for level in self._levels(operation)]
+        # The inherited admission adapter expects split slots first. The
+        # execution schedule still follows adjacent groups in original order.
+        levels = self._levels(operation)
+        split = self.split_level_indices
+        if split is not None:
+            levels = tuple(levels[i] for i in split) + tuple(level for i, level in enumerate(levels) if i not in split)
+        return [level.compare for level in levels]
+
+    def _move_compact(self, level: _Level) -> bool:
+        if self.affine_moves and level.final and level.span > 1:
+            compact_words = level.arity * (level.span - 1)
+            field_words = (level.arity - 1) * self._record_width
+            return self._compact_records and compact_words <= field_words
+        return self._compact_records
+
+    def winner_move_lookup_slots(self, operation: str) -> tuple[IndexedLookup, ...]:
+        """Bind fixed one-exchange rank indicators to the stock lookup inventory."""
+        if not self.indexed_ranks:
+            return ()
+        return tuple(level.rank_lookup for level in self._levels(operation) if level.arity > 2)
 
     def schedule(self, operation: str) -> tuple[list[tuple[str, tuple[int, ...], int]], dict[str, tuple[int, ...]]]:
         floors, products = [], {}
         for level in self._levels(operation):
             floors.append(level.compare)
-            if level.arity > 2:
+            if level.arity > 2 and not self.indexed_ranks:
                 floors.append(level.rank)
-            shape = level.move_shape(self._compact_records, self._record_width)
+            shape = level.move_shape(self._move_compact(level), self._record_width, affine=self.affine_moves)
             if shape[1]:
                 products[f"{level.name}.move"] = shape
         return floors, products
@@ -109,6 +164,9 @@ class MixedArityVocabularyPlan(PrivateVocabularyPlan):
         _, products = self.schedule(operation)
         for level in self._levels(operation):
             if level.arity == 2:
+                continue
+            if self.indexed_ranks:
+                party.check_indexed_lookup(level.rank_lookup)
                 continue
             name, shape, bits = level.rank
             slot = admission.get(name)
@@ -179,17 +237,29 @@ class MixedArityVocabularyPlan(PrivateVocabularyPlan):
                 else:
                     # Strict loss for the earlier lane; its complement is a
                     # loss for the later lane. All sums stay party-local.
-                    lanes = np.eye(level.arity, dtype=np.uint64)
-                    incidence = lanes[earlier] - lanes[later]
-                    losses = losses_earlier @ incidence[:, :-1]
-                    losses += public_one * (np.arange(level.arity - 1, dtype=np.uint64) - np.uint64(1))
-                    prefix = await negative(losses, level.rank, max(1, level.arity - 2))
-                weights = np.concatenate((prefix, public_one - prefix.sum(axis=1, keepdims=True)), axis=1)
+                    losses = np.broadcast_to(public_one * np.arange(level.arity, dtype=np.uint64), scores.shape).copy()
+                    np.add.at(losses.T, earlier, losses_earlier.T)
+                    np.subtract.at(losses.T, later, losses_earlier.T)
+                    losses = losses[:, :-1]
+                    if self.indexed_ranks:
+                        slot = level.rank_lookup
+                        prefix = (await party.lookup_indexed(
+                            share(slot.operation_id, losses.reshape(slot.shape)), slot,
+                        )).values.reshape(losses.shape)
+                    else:
+                        prefix = await negative(losses - public_one, level.rank, max(1, level.arity - 2))
+                weights = complete_vocabulary_weights(prefix, public_one)
+                move_compact = self._move_compact(level)
+                if compact and not move_compact:
+                    records = project(complete_vocabulary_weights(records, public_one))
+                    compact = False
                 scores, records = await self._move_group(party, level, weights, scores, records, compact, share)
                 if level.span == 1:
-                    records = weights if compact else project(weights)
+                    records = (prefix if self.affine_moves else weights) if compact else project(weights)
 
             if compact:
+                if self.affine_moves:
+                    records = complete_vocabulary_weights(records, public_one)
                 records = project(records)
             token = TokenShare(
                 runtime.session_id, operation, bytes.fromhex(peer.state.commitment.digest),
@@ -234,19 +304,32 @@ class MixedArityVocabularyPlan(PrivateVocabularyPlan):
             score_products, products = np.split(products, [level.arity - 1], axis=1)
             scores = scores[:, -1] + score_products.sum(axis=1)
         if records is not None:
-            records = products if compact else child_records[:, -1] + products.reshape(
-                level.groups, level.arity - 1, self._record_width,
-            ).sum(axis=1)
+            if compact and self.affine_moves:
+                # Each child record has total one. After gating, its total
+                # is the corresponding winner weight, already available here.
+                gated = products.reshape(child_records.shape)
+                complete = complete_vocabulary_weights(gated, weights[:, :, None])
+                records = complete.reshape(level.groups, -1)[:, :-1]
+            elif compact:
+                records = products
+            else:
+                records = child_records[:, -1] + products.reshape(
+                    level.groups, level.arity - 1, self._record_width,
+                ).sum(axis=1)
         return scores, records
 
 
 def mixed_arity_vocabulary_plan(
     plan: VocabularyFeedbackPlan, arities: tuple[int, ...], *, split_selector_levels: int,
-    packed_split_two_exchange: bool = False,
+    packed_split_two_exchange: bool = False, split_level_indices: tuple[int, ...] | None = None,
+    indexed_ranks: bool = False, affine_moves: bool = False,
 ) -> VocabularyFeedbackPlan:
     """Retain stock feedback, projection precompute, lookup, KV and graph binding."""
     stock = plan.vocabulary
     values = {field.name: getattr(stock, field.name) for field in fields(PrivateVocabularyPlan)}
     values["split_selector_levels"] = split_selector_levels
     values["packed_split_two_exchange"] = packed_split_two_exchange
-    return replace(plan, vocabulary=MixedArityVocabularyPlan(**values, arities=arities))
+    return replace(plan, vocabulary=MixedArityVocabularyPlan(
+        **values, arities=arities, split_level_indices=split_level_indices,
+        indexed_ranks=indexed_ranks, affine_moves=affine_moves,
+    ))

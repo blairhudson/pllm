@@ -22,7 +22,8 @@ from .shared_mpc import (
     _shape,
 )
 from .shared_score_fusion_interval import (
-    MAX_INTERVAL_BITS, RING, evaluate_interval_batch, interval_key_bytes, issue_interval_batch,
+    MAX_INTERVAL_BITS, RING, evaluate_interval_batch, interval_evaluation_hmac_bound, interval_key_bytes,
+    issue_interval_batch,
 )
 
 _MAX_INTERVAL_EVALUATE_HMACS = 8_000_000
@@ -108,6 +109,14 @@ class IndexedLookup:
         return prod(self.shape)
 
     @property
+    def opened_elements(self) -> int:
+        return self.elements
+
+    @property
+    def admission_fingerprint(self) -> str:
+        return self.fingerprint
+
+    @property
     def output_shape(self) -> tuple[int, int, int, int]:
         return self.shape
 
@@ -128,6 +137,7 @@ class IntervalIndexedLookup(IndexedLookup):
     """Evaluate public scalar or vector functions of one masked index per row."""
 
     additional_columns: tuple[tuple[IndexedTableRow, ...], ...] = field(default=(), kw_only=True)
+    prefix_work_bound: bool = field(default=False, kw_only=True)
     _changes: tuple[tuple[tuple[tuple[int, int], ...], ...] | None, ...] = field(init=False, repr=False)
 
     @classmethod
@@ -138,7 +148,8 @@ class IntervalIndexedLookup(IndexedLookup):
 
     def __post_init__(self) -> None:
         IndexedLookup.__post_init__(self)
-        if (type(self.additional_columns) is not tuple or len(self.additional_columns) > 31
+        if (type(self.prefix_work_bound) is not bool
+                or type(self.additional_columns) is not tuple or len(self.additional_columns) > 31
                 or any(type(column) is not tuple or len(column) != len(self.rows)
                        for column in self.additional_columns)):
             raise SharedMPCError("indexed interval vector columns are invalid")
@@ -176,6 +187,14 @@ class IntervalIndexedLookup(IndexedLookup):
     def output_shape(self) -> tuple[int, int, int, int]:
         return (*self.shape[:-1], 1 + len(self.additional_columns))
 
+    @property
+    def admission_fingerprint(self) -> str:
+        # Accounting does not change the consumed key or output. Commit it
+        # in the admission, while the runtime still verifies table identity.
+        if self.prefix_work_bound:
+            return _digest(["pllm.cyclic-table-prefix-work.v1", self.fingerprint])
+        return self.fingerprint
+
     def _row_columns(self, ordinal: int) -> tuple[IndexedTableRow, ...]:
         return (self.rows[ordinal], *(column[ordinal] for column in self.additional_columns))
 
@@ -188,11 +207,18 @@ class IntervalIndexedLookup(IndexedLookup):
 
     @property
     def evaluate_hmacs(self) -> int:
-        return 3 * prod(self.shape[:2]) * sum(
-            (row.domain.bit_length() - 1) * sum(len(column) + 1 for column in change)
-            for row, change in zip(self.rows, self._changes, strict=True)
-            if change is not None
-        )
+        per_lane = 0
+        for row, changes in zip(self.rows, self._changes, strict=True):
+            if changes is None:
+                continue
+            bits = row.domain.bit_length() - 1
+            # Interval-only rows keep their stricter work charge. Ordinary
+            # rows run one public suffix trie per output in both executors.
+            if not self.prefix_work_bound or isinstance(row, IntervalOnlyTableRow):
+                per_lane += 3 * bits * sum(len(column) + 1 for column in changes)
+            else:
+                per_lane += sum(interval_evaluation_hmac_bound(bits, len(column) + 1) for column in changes)
+        return prod(self.shape[:2]) * per_lane
 
 
 def _cyclic_changes(row: IndexedTableRow) -> tuple[tuple[int, int], ...]:
@@ -227,7 +253,7 @@ class IndexedLookupSchedule:
             raise SharedMPCError("indexed interval schedule exceeds the aggregate evaluation work limit")
         object.__setattr__(self, "graph_digest", _digest([
             "pllm.cyclic-public-table-schedule.v1", self.base_graph_digest,
-            [[(slot.operation_id, slot.fingerprint) for slot in stage] for stage in self.stages],
+            [[(slot.operation_id, slot.admission_fingerprint) for slot in stage] for stage in self.stages],
         ]))
 
     @property
@@ -256,22 +282,26 @@ class _IndexedShare:
 
     def evaluate(self, slot: IndexedLookup, party: int, index: np.ndarray) -> np.ndarray:
         changes = slot._changes if isinstance(slot, IntervalIndexedLookup) else (None,) * len(slot.rows)
-        result = []
+        result = np.empty(slot.output_shape, dtype=np.uint64)
+        # Group identical public functions, never masks. Keep each row's keys
+        # and openings in the same row-major order across batch and head lanes.
+        groups = {}
         for ordinal, (row, body, change) in enumerate(zip(slot.rows, self.tables, changes, strict=True)):
-            queries = index[:, :, ordinal, 0]
             if change is None:
+                queries = index[:, :, ordinal, 0]
                 selected = np.take_along_axis(body, queries[..., None, None].astype(np.intp), axis=-1)
-                result.append(selected[..., 0])
+                result[:, :, ordinal, :] = selected[..., 0]
             else:
-                outputs = []
-                for column, deltas in zip(slot._row_columns(ordinal), change, strict=True):
-                    last = column.values[-1] % RING if len(column.values) == row.domain else 0
-                    values = evaluate_interval_batch(
-                        body, party, row.domain.bit_length() - 1, queries, deltas, last,
-                    )
-                    outputs.append(values.reshape(queries.shape))
-                result.append(np.stack(outputs, axis=-1))
-        return np.stack(result, axis=2)
+                groups.setdefault(slot._row_columns(ordinal), []).append(ordinal)
+        for columns, rows in groups.items():
+            domain = columns[0].domain
+            body = b"".join(self.tables[i] for i in rows)
+            queries = index.transpose(2, 0, 1, 3)[rows, :, :, 0]
+            for out, (column, deltas) in enumerate(zip(columns, changes[rows[0]], strict=True)):
+                last = column.values[-1] % RING if len(column.values) == domain else 0
+                values = evaluate_interval_batch(body, party, domain.bit_length() - 1, queries, deltas, last)
+                result.transpose(2, 0, 1, 3)[rows, :, :, out] = values.reshape(queries.shape)
+        return result
 
     def pack(self) -> bytes:
         return b"".join(

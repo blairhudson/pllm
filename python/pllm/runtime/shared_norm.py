@@ -509,8 +509,9 @@ class NetworkSharedRMSNorm:
             if self.refine_inverse:
                 raise SharedMPCError("RMSNorm Newton refinement requires exact truncation")
 
+        rank = None
         if indexed is not None and indexed.square is not None:
-            square = await _evaluate_norm_lookup(self.party, value, indexed.square)
+            square, rank = await indexed.evaluate_square(self.party, value)
         else:
             square = await self.party.multiply(value, value, f"{self.prefix}.square")
             square = await self.party.truncate(
@@ -526,7 +527,7 @@ class NetworkSharedRMSNorm:
         else:
             inverse = await self._evaluate_staircase(total, table)
         if indexed is not None and indexed.tail is not None:
-            return await indexed.tail.run(self.party, value, inverse)
+            return await indexed.tail.run(self.party, value, inverse, rank)
         inverse = runtime.broadcast_last(
             inverse, value.shape[-1], f"{self.prefix}.inverse_broadcast"
         )

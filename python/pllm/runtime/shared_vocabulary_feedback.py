@@ -9,6 +9,7 @@ from dataclasses import asdict, dataclass, field, replace
 import numpy as np
 
 from .shared_attention_capacity import check_packed_attention_floors
+from .shared_boolean_comparison import BooleanCarryComparison, BooleanComparisonSchedule
 from .shared_embedding_precompute import _PublicEmbeddingPrecompute
 from .shared_indexed import IndexedLookup, IndexedLookupSchedule
 from .shared_layer import NetworkSharedLayer, SharedLayerPlan
@@ -22,6 +23,10 @@ from .shared_vocabulary_compare import FastVocabularyInventory, VocabularyCompar
 from .shared_vocabulary_split import verify_split_comparison_bound
 
 
+_LookupSlot = IndexedLookup | ScoreFloorFusion | BooleanCarryComparison
+_LookupStages = tuple[tuple[_LookupSlot, ...], ...]
+
+
 @dataclass(frozen=True, slots=True, eq=False)
 class VocabularyFeedbackPlan:
     layers: tuple[SharedLayerPlan, ...]
@@ -32,6 +37,7 @@ class VocabularyFeedbackPlan:
     packed_attention_values: bool = field(default=False, kw_only=True)
     _continued_selection: PrivateVocabularyPlan | None = field(init=False, default=None, repr=False)
     _projection_fingerprint: str | None = field(init=False, default=None, repr=False)
+    _public_binding: tuple[str, str, _LookupStages] | None = field(init=False, default=None, repr=False)
 
     def __post_init__(self) -> None:
         if not isinstance(self.layers, tuple) or not self.layers or any(
@@ -106,20 +112,30 @@ class VocabularyFeedbackPlan:
         digest, _ = self._graph_binding()
         return digest
 
-    def _graph_binding(self) -> tuple[str, list[tuple[IndexedLookup | ScoreFloorFusion, ...]]]:
-        digest = hashlib.sha256(self.graph().encode()).hexdigest()
+    def _graph_binding(self) -> tuple[str, _LookupStages]:
+        # Reuse only public, immutable schedules. Rehash the graph at every
+        # admission: callers can retain aliases to public layer arrays.
+        base = digest = hashlib.sha256(self.graph().encode()).hexdigest()
+        cached = self._public_binding
+        if cached is not None and cached[0] == base:
+            return cached[1], cached[2]
         lookups = []
         self.schedule(lookups=lookups)
+        boolean = tuple(tuple(slot for slot in stage if isinstance(slot, BooleanCarryComparison)) for stage in lookups)
         fusion = tuple(tuple(slot for slot in stage if isinstance(slot, ScoreFloorFusion)) for stage in lookups)
         indexed = tuple(tuple(slot for slot in stage if isinstance(slot, IndexedLookup)) for stage in lookups)
-        # Match the dealer's binding order: score material first, indexed material second.
+        # Match dealer binding order: Boolean, score, then indexed material.
+        if any(boolean):
+            digest = BooleanComparisonSchedule(digest, boolean).graph_digest
         if any(fusion):
             digest = ScoreFusionSchedule(digest, fusion).graph_digest
         if any(indexed):
             digest = IndexedLookupSchedule(digest, indexed).graph_digest
-        return digest, lookups
+        stages = tuple(lookups)
+        object.__setattr__(self, "_public_binding", (base, digest, stages))
+        return digest, stages
 
-    def schedule(self, *, lookups: list[tuple[IndexedLookup | ScoreFloorFusion, ...]] | None = None):
+    def schedule(self, *, lookups: list[tuple[_LookupSlot, ...]] | None = None):
         """Return floor and multiplication stages; optionally append typed lookup stages."""
         stages = []
         lookup_stages = []
@@ -138,12 +154,14 @@ class VocabularyFeedbackPlan:
             if not self.vocabulary.single_opening and any(isinstance(slot, ScoreFloorFusion) for slot in layer_lookups):
                 raise SharedMPCError("serial score fusion requires single-opening vocabulary delivery")
             selector = self._selector(stop)
-            shifts, pairs = selector.schedule(f"vocabulary.{stop}")
-            layer_lookups.extend(selector.winner_move_lookup_slots(f"vocabulary.{stop}"))
+            operation = f"vocabulary.{stop}"
+            shifts, pairs = selector.schedule(operation)
             floors.extend(shifts)
             products.update(pairs)
             stages.append((floors, products))
-            lookup_stages.append(tuple(layer_lookups))
+            lookup_stages.append((
+                *layer_lookups, *selector.winner_move_lookup_slots(operation), *selector.boolean_comparison_slots(operation),
+            ))
         if lookups is not None:
             lookups.extend(lookup_stages)
         return stages
@@ -153,14 +171,17 @@ class VocabularyFeedbackPlan:
         selector = frozenset(
             name for stop in range(1, self.decisions + 1)
             for name, _, _ in self.vocabulary._comparison_geometry(f"vocabulary.{stop}")[
-                :self.vocabulary.split_selector_levels
+                self.vocabulary.boolean_selector_levels:self.vocabulary.split_selector_levels
             ]
         )
         return selector.union(self._packed_attention_floors())
 
     @property
     def packed_split_two_exchange(self) -> bool:
-        return self.vocabulary.packed_split_two_exchange or bool(self._packed_attention_floors())
+        return (
+            self.vocabulary.packed_split_two_exchange
+            and self.vocabulary.boolean_selector_levels < self.vocabulary.split_selector_levels
+        ) or bool(self._packed_attention_floors())
 
     def _packed_attention_floors(self) -> dict[str, tuple[int, ...]]:
         if not self.packed_attention_values:
@@ -200,7 +221,7 @@ class NetworkVocabularyFeedback:
                         if party.score_fusion is None:
                             raise SharedMPCError("vocabulary feedback lacks admitted score fusion")
                         party.score_fusion.check(slot)
-                    else:
+                    elif isinstance(slot, IndexedLookup):
                         party.check_indexed_lookup(slot)
             if plan.vocabulary.algorithm == "radix_fss" and not plan.vocabulary.single_opening:
                 source = party.preprocessing

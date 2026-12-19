@@ -12,7 +12,9 @@ from .shared_indexed import IntervalIndexedLookup
 from .shared_mlp import CARRY_GATE_FUSION, PROJECTION_FUSIONS, NetworkGateFusion, SharedMLPWeights, network_mlp_schedule
 from .shared_mpc import PublicQuantizedMatrix, SharedMPCError, SharedTensor
 from .shared_norm import NetworkSharedRMSNorm, RMSNormApproximation
-from .shared_norm_fusion import RMSNormLookupMethod, check_norm_lookup_method, uses_square_lookup
+from .shared_norm_fusion import (
+    RMSNormLookupMethod, check_norm_lookup_method, uses_joint_tail_lookup, uses_square_lookup,
+)
 from .shared_party import NetworkSharedMLP, SharedComputeParty, SharedMLPBounds
 from .shared_periodic import _PeriodicLayer
 from .shared_prefix import NetworkSharedPrefixAttention, PREFIX_ROWS
@@ -157,7 +159,7 @@ class SharedLayerPlan:
             ))
             if not uses_square_lookup(lookup_method):
                 products[f"{name}.square"] = norm_shape
-            if lookup_method != "square_inverse_tail_interval":
+            if not uses_joint_tail_lookup(lookup_method):
                 products[f"{name}.normalize"] = norm_shape
             if not self.staircase_norm:
                 for stage in ("square", "statistic", "update"):

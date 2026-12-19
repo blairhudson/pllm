@@ -20,6 +20,14 @@ def interval_key_bytes(bits: int) -> int:
     return _SEED_BYTES + _WORD.size * bits
 
 
+def interval_evaluation_hmac_bound(bits: int, query_count: int) -> int:
+    """Worst-case work of one suffix trie, for every public cyclic translation."""
+    # Each query visits one node per depth, even when duplicated or translated
+    # across zero. At depth d there are only 2**d possible prefixes. Each
+    # occupied prefix stretches at most two children and evaluates one leaf.
+    return 3 * sum(min(1 << depth, query_count) for depth in range(bits))
+
+
 def issue_interval_keys(dealer: PointKeyDealer, gate: str, point: int, bits: int) -> tuple[bytes, bytes]:
     """Issue one additive prefix-membership correction per DPF level.
 

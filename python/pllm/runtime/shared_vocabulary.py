@@ -9,6 +9,7 @@ from typing import Literal
 
 import numpy as np
 
+from .shared_boolean_comparison import BooleanCarryComparison
 from .shared_compact_fss import ArithmeticComparisons
 from .shared_floor_pack import WIDE_ARITHMETIC_BITS
 from .shared_indexed import IndexedLookup
@@ -53,6 +54,8 @@ class PrivateVocabularyPlan:
     ``split_comparison_bound`` enables 14-bit floors on the packed split prefix.
     It must bound the absolute difference between any two input logits; a
     feedback plan verifies this contract from its complete public output head.
+    ``boolean_selector_levels`` replaces the first N comparisons of that
+    split prefix with Boolean carry circuits and arithmetic bit conversion.
     ``parallel_winner_moves`` replaces the final five binary levels with two
     batched winner moves. It requires the associated indexed lookup slots.
     """
@@ -70,6 +73,7 @@ class PrivateVocabularyPlan:
     packed_split_two_exchange: bool = False
     parallel_winner_moves: bool = False
     split_comparison_bound: int | None = field(default=None, kw_only=True)
+    boolean_selector_levels: int = field(default=0, kw_only=True)
 
     def __post_init__(self) -> None:
         rows = self.embeddings
@@ -90,6 +94,12 @@ class PrivateVocabularyPlan:
             self.packed_split_two_exchange and not self.split_selector_levels
         ):
             raise SharedMPCError("two-exchange packed split requires split selector levels")
+        if (
+            type(self.boolean_selector_levels) is not int
+            or not 0 <= self.boolean_selector_levels <= min(self.split_selector_levels, self._binary_levels)
+            or (self.boolean_selector_levels and type(self) is not PrivateVocabularyPlan)
+        ):
+            raise SharedMPCError("Boolean selector levels must name a binary comparison prefix within split levels")
         if type(self.parallel_winner_moves) is not bool or (
             self.parallel_winner_moves and (
                 not self.single_opening or self.compressed_moves or self._binary_levels < 1
@@ -148,6 +158,8 @@ class PrivateVocabularyPlan:
             fields["split_selector_levels"] = self.split_selector_levels
         if self.split_comparison_bound is not None:
             fields["split_comparison_bound"] = self.split_comparison_bound
+        if self.boolean_selector_levels:
+            fields["boolean_selector_levels"] = self.boolean_selector_levels
         if self.packed_split_two_exchange:
             fields["packed_split_two_exchange"] = True
         if self.parallel_winner_moves:
@@ -206,6 +218,18 @@ class PrivateVocabularyPlan:
         """Return the typed lookup slots to admit with this step."""
         return tuple(stage.lookup for stage in self._winner_moves(operation))
 
+    def boolean_comparison_slots(self, operation: str) -> tuple[BooleanCarryComparison, ...]:
+        """Admit Boolean comparison material separately from arithmetic floors."""
+        if not self.boolean_selector_levels:
+            return ()
+        bound = 2 * self.logit_bound
+        if self.split_comparison_bound is not None:
+            bound = min(bound, self.split_comparison_bound)
+        return tuple(
+            BooleanCarryComparison(name, shape, bound)
+            for name, shape, _ in self._comparison_geometry(operation)[:self.boolean_selector_levels]
+        )
+
     def _comparison_bits(self, level: int) -> int:
         if not self.single_opening:
             return (2 * self.logit_bound).bit_length()
@@ -229,7 +253,7 @@ class PrivateVocabularyPlan:
     def schedule(self, operation: str) -> tuple[list[tuple[str, tuple[int, ...], int]], dict[str, tuple[int, ...]]]:
         """Schedule per-level moves and any deferred compressed record join."""
         geometry = self._comparison_geometry(operation)
-        floors = geometry if self.algorithm == "tree" or self.single_opening else []
+        floors = geometry[self.boolean_selector_levels:] if self.algorithm == "tree" or self.single_opening else []
         if self.compressed_moves:
             return floors, self._move_layout.shapes(operation)
         products = {}
@@ -262,8 +286,14 @@ class PrivateVocabularyPlan:
         ):
             raise SharedMPCError("private vocabulary single opening lacks peer-bound admission")
         slots = {slot.operation_id: slot for slot in admission.slots}
+        for comparison in self.boolean_comparison_slots(operation):
+            if comparison.operation_id in slots:
+                raise SharedMPCError("private vocabulary Boolean comparison overlaps floor admission")
+            comparison.check(party)
         split_method = PACKED_SPLIT_TWO_EXCHANGE_METHOD if self.packed_split_two_exchange else PACKED_SPLIT_METHOD
         for level, (name, shape, bits) in enumerate(self._comparison_geometry(operation)):
+            if level < self.boolean_selector_levels:
+                continue
             slot = slots.get(name)
             if level < self.split_selector_levels:
                 if (slot is None or slot.method != split_method
@@ -308,7 +338,7 @@ class PrivateVocabularyPlan:
 
     def check_winner_move_material(self, party: SharedComputeParty, operation: str) -> None:
         """Preflight every lookup and product before entering the opt-in selector."""
-        if not self.parallel_winner_moves:
+        if not (self.parallel_winner_moves or self.boolean_selector_levels):
             return
         for slot in self.winner_move_lookup_slots(operation):
             party.check_indexed_lookup(slot)
@@ -316,6 +346,8 @@ class PrivateVocabularyPlan:
         for name, shape in products.items():
             triple = party.preprocessing._triples.get(name)
             if triple is None or (triple.triple_id, triple.shape) != (name, shape):
+                if self.boolean_selector_levels:
+                    raise SharedMPCError("private vocabulary Boolean selector move material is incomplete")
                 raise SharedMPCError("private vocabulary winner move material is incomplete")
 
     async def select(
@@ -370,6 +402,7 @@ class PrivateVocabularyPlan:
             else:
                 public = np.concatenate(public_fields, axis=1)
                 public_left, public_right = public[::2], public[1::2]
+            boolean_slots = self.boolean_comparison_slots(operation)
             for level, (compare, _, bits) in enumerate(self._comparison_geometry(operation)[:self._binary_levels]):
                 move = f"{operation}.{level}.move"
                 left, right = scores[::2], scores[1::2]
@@ -377,12 +410,16 @@ class PrivateVocabularyPlan:
                 # therefore preserves the lowest index on ties at every level.
                 # With single opening, widen the public floor divisor only:
                 # the original signed difference still floors to -1 or 0.
-                diff = share(compare, left - right, 1 << bits)
-                if fast is None:
-                    sign = await party.truncate(diff, compare, bits=bits, signed_bound=self._difference_bound(bits))
+                difference = left - right
+                if level < len(boolean_slots):
+                    choose_right = await boolean_slots[level].run(party, share(compare, difference))
                 else:
-                    sign = await fast.floor(party, diff, fast_slots[level], signed_bound=2 * self.logit_bound)
-                choose_right = runtime.mul_public(sign, -1, f"{move}.choice")
+                    diff = share(compare, difference, 1 << bits)
+                    if fast is None:
+                        sign = await party.truncate(diff, compare, bits=bits, signed_bound=self._difference_bound(bits))
+                    else:
+                        sign = await fast.floor(party, diff, fast_slots[level], signed_bound=2 * self.logit_bound)
+                    choose_right = runtime.mul_public(sign, -1, f"{move}.choice")
                 if compressed is not None:
                     scores = await compressed.move(level, choose_right, scores, move)
                     continue

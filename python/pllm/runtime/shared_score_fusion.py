@@ -51,6 +51,7 @@ _MAX_KEYS = 2 << 20
 _MAX_BODY = 8 << 20
 _MAX_HMAC_PER_ROLE = 8_000_000
 _MASK_DTYPE = np.dtype(np.uint16)
+_BOOLEAN_ENCODINGS = ("boolean_selectors", "boolean_paired_selectors")
 
 
 def _digest(value: object) -> str:
@@ -131,9 +132,9 @@ class ScoreFloorFusion:
             or (not self.reuse_rows and shape[2] > shape[3])
         ):
             raise SharedMPCError("score fusion causal geometry or operation identity is invalid")
-        if (type(self.encoding) is not str or self.encoding not in ("interval", "packed_point", "boolean_selectors")
+        if (type(self.encoding) is not str or self.encoding not in ("interval", "packed_point", *_BOOLEAN_ENCODINGS)
                 or type(self.selector_outputs) is not bool
-                or (self.encoding == "boolean_selectors" and not self.selector_outputs)):
+                or (self.encoding in _BOOLEAN_ENCODINGS and not self.selector_outputs)):
             raise SharedMPCError("score fusion encoding is invalid")
         _bounded_elements(shape, _MAX_OPENINGS)
         scale, coefficient, bound = self.scale, self.coefficient, self.raw_bound
@@ -177,13 +178,16 @@ class ScoreFloorFusion:
         output_bits = len(changes) if self.selector_outputs else (last - minimum).bit_length()
         object.__setattr__(self, "_output_bits", max(1, output_bits))
         boolean = None
-        if self.encoding == "boolean_selectors":
+        if self.encoding in _BOOLEAN_ENCODINGS:
             # Boolean gates are bounded by the word width, not by the
             # exponential leaf enumeration of the packed-point evaluator.
             if not 1 <= output_bits <= 64 or self.conversion_bits > _MAX_OPENINGS:
                 raise SharedMPCError("Boolean score fusion exceeds the domain or bit-conversion limit")
             low_bits = min(scale.bit_length() - 1, bits - 1)
-            boolean = BooleanScoreSelectors(bits, low_bits, tuple(threshold for threshold, _ in changes))
+            boolean = BooleanScoreSelectors(
+                bits, low_bits, tuple(threshold for threshold, _ in changes),
+                paired_high=self.encoding == "boolean_paired_selectors",
+            )
         object.__setattr__(self, "_boolean", boolean)
         identity = [
             "pllm.score-floor-interval.v1", shape, scale, coefficient, bound, self.reuse_rows, bits, changes, last,
@@ -194,6 +198,8 @@ class ScoreFloorFusion:
             identity.extend(["pllm.score-floor-packed-point.v1", self._output_bits, flips])
         if boolean is not None:
             identity.extend(["pllm.score-floor-boolean-selectors.v1", boolean.low_bits, boolean.gate_counts])
+            if boolean.paired_high:
+                identity.append("pllm.score-floor-paired-high.v1")
         if any(len(name.encode()) > 128 for name in self.frame_operations):
             raise SharedMPCError("score fusion bit-conversion identity is too long")
         if self.selector_outputs:

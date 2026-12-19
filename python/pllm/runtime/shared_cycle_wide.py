@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import hashlib
+import secrets
 from dataclasses import dataclass
 from math import prod
 
 import numpy as np
 
 from .shared_arithmetic_fss import _ArithmeticMaskShare
+from .shared_boolean_comparison import BooleanCarryComparison, BooleanComparisonInventory, BooleanComparisonSchedule
 from .shared_compact_fss import (
     ArithmeticComparisons,
     _PackedPointShare,
@@ -23,6 +25,7 @@ from .shared_compact_prep import (
     _HEADER,
     _Layout,
     _POINT_SEED_BYTES,
+    _SHARE_SEED_BYTES,
     _decode_key,
     _encode_key,
     _mask_arrays,
@@ -31,6 +34,7 @@ from .shared_compact_prep import (
     _read_words,
     _record,
     _record_cursor,
+    _stream,
     _word_bytes,
 )
 from .shared_indexed import IndexedLookup, IndexedLookupSchedule, IndexedPartyInventory, _IndexedShare, issue_indexed_slot
@@ -54,24 +58,27 @@ from .shared_wide import (
 )
 
 _DENSE_PACKED = CompactPrepFormat(packed_controls=True)
+_SEEDED_PACKED = CompactPrepFormat(seeded=True, packed_controls=True)
 
 
 @dataclass(frozen=True, slots=True)
 class CycleLookups:
-    """Bind the two optional lookup schedules before allocating wide material."""
+    """Bind optional typed lookup schedules before allocating wide material."""
 
     graph_digest: str
-    stages: tuple[tuple[IndexedLookup | ScoreFloorFusion, ...], ...]
+    stages: tuple[tuple[IndexedLookup | ScoreFloorFusion | BooleanCarryComparison, ...], ...]
     indexed: IndexedLookupSchedule | None
     fusion: ScoreFusionSchedule | None
+    boolean: BooleanComparisonSchedule | None
     residual: tuple[int, int, int]
 
     @classmethod
     def bind(cls, digest, stages, wide_stages):
         indexed = tuple(tuple(s for s in step if isinstance(s, IndexedLookup)) for step in stages)
         fused = tuple(tuple(s for s in step if isinstance(s, ScoreFloorFusion)) for step in stages)
+        comparisons = tuple(tuple(s for s in step if isinstance(s, BooleanCarryComparison)) for step in stages)
         names = [s.operation_id for step in indexed for s in step]
-        names.extend(name for step in fused for s in step for name in s.frame_operations)
+        names.extend(name for step in fused + comparisons for s in step for name in s.frame_operations)
         occupied = set()
         for slots, core, carries in wide_stages:
             occupied.update(core)
@@ -79,11 +86,14 @@ class CycleLookups:
             for slot in slots:
                 name = slot.operation_id
                 occupied.update((name, f"{name}.bit", f"{name}.wide.bits", f"{name}.wide.compose"))
-        if (len(stages) != len(wide_stages) or sum(map(len, stages)) != sum(map(len, indexed + fused))
+        if (len(stages) != len(wide_stages) or sum(map(len, stages)) != sum(map(len, indexed + fused + comparisons))
                 or len(names) != len(set(names)) or occupied.intersection(names)):
             raise SharedMPCError("invalid or colliding cycle lookup slots")
         limits = (16_384, 2 << 20, 8 << 20)
-        fusion = index = None
+        fusion = index = boolean = None
+        if any(comparisons):
+            boolean = BooleanComparisonSchedule(digest, comparisons)
+            digest = boolean.graph_digest
         if any(fused):
             fusion = ScoreFusionSchedule(digest, fused)
             digest, limits = fusion.graph_digest, fusion.residual_budget()
@@ -94,7 +104,11 @@ class CycleLookups:
             fused_work = sum(slot.evaluate_hmacs for slot in fusion.slots) if fusion else 0
             if fused_work + index.evaluate_hmacs > _MAX_HMAC_PER_ROLE:
                 raise SharedMPCError("cycle lookup schedule exceeds the aggregate evaluation work limit")
-        return cls(digest, tuple(stages), index, fusion, limits)
+        if boolean:
+            limits = limits[0], limits[1] - boolean.key_bytes, limits[2] - boolean.body_bytes
+            if min(limits) < 0:
+                raise SharedMPCError("cycle Boolean comparison exceeds the aggregate material budget")
+        return cls(digest, tuple(stages), index, fusion, boolean, limits)
 
     @property
     def body_bytes(self):
@@ -132,6 +146,11 @@ class CycleLookups:
                         share = holder._take(slot)
                         body.extend(share.shift.astype("<u2", copy=False).tobytes())
                         body.extend(share.keys)
+            if self.boolean:
+                for slot in self.boolean.slots:
+                    for body, material in zip(bodies, slot._issue(), strict=True):
+                        slot._check_body(material)
+                        body.extend(material)
             if any(len(body) != self.body_bytes for body in bodies):
                 raise SharedMPCError("cycle lookup record differs from admission")
             return bodies
@@ -159,6 +178,13 @@ class CycleLookups:
                     slot.fingerprint, shift, cursor.take(slot.key_bytes).tobytes(),
                 )
             inventory._bind_fusion(fusion)
+        if self.boolean:
+            source = BooleanComparisonInventory(admission, party, self.boolean, cursor.take)
+            try:
+                inventory._bind_boolean_comparisons(source)
+            except BaseException:
+                source.cancel()
+                raise
 
 
 class _WideCyclePacket(CompactPrepPacket):
@@ -194,19 +220,73 @@ class _WideCyclePacket(CompactPrepPacket):
             raise
 
 
-def _decode_wide_body(cursor, inventory, slots, triples, budget):
+def _seeded_wide_sizes(slots, triples):
+    mask_bytes = 0
+    for slot in slots:
+        lanes = prod(slot.shape)
+        if slot.method in _DIRECT_METHODS:
+            mask_bytes += 24 * lanes
+        elif slot.method in _SPLIT_METHODS:
+            product = 8 if slot.method == PACKED_SPLIT_TWO_EXCHANGE_METHOD else 0
+            mask_bytes += (24 + 9 * _PREDICATES + product) * lanes
+        else:
+            mask_bytes += 8 * sum(map(prod, _mask_shapes(slot))) + lanes
+    return mask_bytes, 24 * sum(prod(shape) for _, shape in triples)
+
+
+def _encode_seeded_wide_bodies(inventories, layout, slots):
+    """Reshare admitted masks and issue wire triples for a single dealer frame."""
+    mask_bytes, triple_bytes = _seeded_wide_sizes(slots, layout.triples)
+    # Small frames stay dense so neither recipient pays extra or needs more
+    # wire capacity than the admitted body.
+    if min(mask_bytes + triple_bytes, 2 * triple_bytes // 3) <= _SHARE_SEED_BYTES:
+        return None
+    first_seed, second_seed = (secrets.token_bytes(_SHARE_SEED_BYTES) for _ in inventories)
+    first, _, _ = _encode_wide_body(inventories[0], slots, (), consume=False, omit_masks=True)
+    random_masks = _stream(first_seed, layout, 0, 0, mask_bytes)
+    second, _, _ = _encode_wide_body(
+        inventories[1], slots, (), consume=False, mask_peer=inventories[0], random_masks=random_masks,
+    )
+    if random_masks.remaining:
+        raise SharedMPCError("seeded wide mask shares differ from the admitted layout")
+    first[:0], second[:0] = first_seed, second_seed
+
+    # Reuse the compact dealer's share construction. Only party 1 receives
+    # a correction to c; each party derives its a and b from its own seed.
+    first_triples = _stream(first_seed, layout, 0, 1, triple_bytes)
+    second_triples = _stream(second_seed, layout, 1, 1, triple_bytes)
+    for _, shape in layout.triples:
+        a, b, c = (_read_words(first_triples, shape) for _ in range(3))
+        x, y, z = (_read_words(second_triples, shape) for _ in range(3))
+        second.extend(_word_bytes((a + x) * (b + y) - c - z))
+    logical_bytes = len(first) - _SHARE_SEED_BYTES + mask_bytes + triple_bytes
+    if logical_bytes != len(second) - _SHARE_SEED_BYTES + 2 * triple_bytes // 3:
+        raise SharedMPCError("seeded wide parties encoded unequal logical bodies")
+    return (first, second), logical_bytes
+
+
+def _decode_wide_body(cursor, inventory, slots, triples, budget, *, seeded_layout=None):
     session, party = inventory.session_id, inventory.party
     arrays = key_bytes = prefixes = discarded = 0
+    mask_source = triple_source = cursor
+    if seeded_layout is not None:
+        seed = cursor.take(_SHARE_SEED_BYTES).tobytes()
+        mask_bytes, triple_bytes = _seeded_wide_sizes(slots, triples)
+        if party == 0:
+            mask_source = _stream(seed, seeded_layout, party, 0, mask_bytes)
+        triple_source = _stream(seed, seeded_layout, party, 1, triple_bytes)
 
-    def words(shape):
+    def words(shape, source):
         nonlocal arrays
-        array = _read_words(cursor, shape)
+        array = _read_words(source, shape)
         arrays += array.nbytes
         return array
 
     def bits(shape):
         nonlocal arrays
-        array = _read_boolean(cursor, shape)
+        array = _read_boolean(mask_source, shape)
+        if mask_source is not cursor:
+            array &= 1
         arrays += array.nbytes
         if (array > 1).any():
             raise SharedMPCError("wide preparation Boolean mask is invalid")
@@ -221,7 +301,7 @@ def _decode_wide_body(cursor, inventory, slots, triples, budget):
         name, shape = slot.operation_id, slot.shape
         identity = session, name, party
         if slot.method in _DIRECT_METHODS:
-            value, shifted, sign = (words(shape) for _ in range(3))
+            value, shifted, sign = (words(shape, mask_source) for _ in range(3))
             if slot.method in _ARITHMETIC_DCF_METHODS:
                 table = ArithmeticComparisons.read_delivery(
                     cursor.take, slot.bits, prod(shape), party,
@@ -229,16 +309,16 @@ def _decode_wide_body(cursor, inventory, slots, triples, budget):
                 )
                 key_bytes += table.nbytes
             else:
-                table = words((prod(shape), 1 << slot.bits))
+                table = words((prod(shape), 1 << slot.bits), cursor)
                 table.flags.writeable = False
             inventory._require_space(name)
             inventory._direct[name] = _ArithmeticMaskShare(*identity, slot.bits, budget, value, shifted, sign, table)
             continue
         if slot.method in _SPLIT_METHODS:
-            value, shifted, sign = (words(shape) for _ in range(3))
+            value, shifted, sign = (words(shape, mask_source) for _ in range(3))
             shape_bits = (*shape, _PREDICATES)
-            boolean, ring = bits(shape_bits), words(shape_bits)
-            product_share = words(shape) if slot.method == PACKED_SPLIT_TWO_EXCHANGE_METHOD else None
+            boolean, ring = bits(shape_bits), words(shape_bits, mask_source)
+            product_share = words(shape, mask_source) if slot.method == PACKED_SPLIT_TWO_EXCHANGE_METHOD else None
             keys = tuple(
                 key(f"{name}.{lane}.{predicate}", slot.low_bits, slot.method in _PACKED_SPLIT_METHODS)
                 for lane in range(prod(shape)) for predicate in _PREDICATE_NAMES
@@ -252,7 +332,7 @@ def _decode_wide_body(cursor, inventory, slots, triples, budget):
                 mask.cancel()
                 raise
         else:
-            value, shifted, sign, ring, high = (words(dims) for dims in _mask_shapes(slot))
+            value, shifted, sign, ring, high = (words(dims, mask_source) for dims in _mask_shapes(slot))
             boolean = bits(shape)
             width = slot.low_bits or slot.bits
             keys = tuple(key(f"{name}.{lane}", width, slot.method == _PACKED) for lane in range(prod(shape)))
@@ -274,23 +354,51 @@ def _decode_wide_body(cursor, inventory, slots, triples, budget):
             discarded += size
         prefixes += sum(k.expanded_bytes for k in keys)
     for name, shape in triples:
-        a, b, c = (words(shape) for _ in range(3))
+        a, b, c = (words(shape, triple_source) for _ in range(3))
+        if seeded_layout is not None and party == 1:
+            c += _read_words(cursor, shape)
         inventory.add_triple(name, BeaverTripleShare(session, name, party, a, b, c))
+    if ((mask_source is not cursor and mask_source.remaining)
+            or (triple_source is not cursor and triple_source.remaining)):
+        raise SharedMPCError("seeded wide shares differ from the admitted layout")
     return ReadyPrepBytes(arrays, key_bytes - discarded, prefixes), discarded
 
 
-def _encode_wide_body(inventory, slots, triples, *, consume=True):
+def _wide_mask(inventory, slot):
+    name = slot.operation_id
+    if slot.method in _DIRECT_METHODS:
+        mask = inventory._direct[name]
+        return mask, (mask.value, mask.shifted, mask.sign_bit_share)
+    if slot.method in _SPLIT_METHODS:
+        mask = inventory._wide_masks[name]
+        arrays = (mask.value, mask.shifted, mask.sign_bit_share, mask.xor_shares, mask.ring_shares)
+        if mask.product_share is not None:
+            arrays += (mask.product_share,)
+        return mask, arrays
+    mask = inventory._fss_masks[name]
+    return mask, (*_mask_arrays(mask), mask.xor_mask_share)
+
+
+def _encode_wide_body(inventory, slots, triples, *, consume=True, omit_masks=False, mask_peer=None, random_masks=None):
     # Streaming snapshots issuer-owned bodies before the final dealer seal.
     # The original bodies must survive that seal's completeness checks.
     payload = bytearray()
     roots = corrections = 0
     for slot in slots:
-        name = slot.operation_id
+        mask, arrays = _wide_mask(inventory, slot)
+        if mask_peer is not None:
+            _, peer_arrays = _wide_mask(mask_peer, slot)
+            for array, peer in zip(arrays, peer_arrays, strict=True):
+                if array.dtype == np.uint8:
+                    random_bits = _read_boolean(random_masks, array.shape) & 1
+                    payload.extend((array ^ peer ^ random_bits).tobytes())
+                else:
+                    payload.extend(_word_bytes(array + peer - _read_words(random_masks, array.shape)))
+        elif not omit_masks:
+            for array in arrays:
+                payload.extend(array.tobytes() if array.dtype == np.uint8 else _word_bytes(array))
         if slot.method in _DIRECT_METHODS:
-            direct = inventory._direct[name]
-            for array in (direct.value, direct.shifted, direct.sign_bit_share):
-                payload.extend(_word_bytes(array))
-            table = direct._comparison_table
+            table = mask._comparison_table
             if slot.method in _ARITHMETIC_DCF_METHODS:
                 if not isinstance(table, ArithmeticComparisons):
                     raise SharedMPCError("compact arithmetic material is unavailable for delivery")
@@ -301,21 +409,7 @@ def _encode_wide_body(inventory, slots, triples, *, consume=True):
             else:
                 payload.extend(_word_bytes(table))
             continue
-        if slot.method in _SPLIT_METHODS:
-            wide = inventory._wide_masks[name]
-            for array in (wide.value, wide.shifted, wide.sign_bit_share):
-                payload.extend(_word_bytes(array))
-            payload.extend(wide.xor_shares.tobytes())
-            payload.extend(_word_bytes(wide.ring_shares))
-            if wide.product_share is not None:
-                payload.extend(_word_bytes(wide.product_share))
-            keys = wide.keys
-        else:
-            fss = inventory._fss_masks[name]
-            for array in _mask_arrays(fss):
-                payload.extend(_word_bytes(array))
-            payload.extend(fss.xor_mask_share.tobytes())
-            keys = fss.comparison_keys
+        keys = mask.keys if slot.method in _SPLIT_METHODS else mask.comparison_keys
         for key in keys:
             if isinstance(key, _PackedPointShare):
                 encoded = key._take_delivery_body() if consume else key._body
