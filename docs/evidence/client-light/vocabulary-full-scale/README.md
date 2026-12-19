@@ -1,5 +1,8 @@
 # Full-head fused vocabulary: width 16
 
+Follow-up: [mixed selectors, interval decoding and streamed refill](../vocabulary-latency/)
+reached 0.796 replenished TPS and 60 peak continuation exchanges at 256 × 16.
+
 ## Replenished WAN cycles
 
 All five runs retained every candidate and both decoder layers. Each ran two
