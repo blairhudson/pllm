@@ -243,7 +243,7 @@ class RMSNormApproximation:
                 indexed = _NormLookups.compile(
                     shape, self.scale, signed_bound, prefix=prefix, method=lookup_method,
                     index_bound=table.index_bound, thresholds=table.thresholds, differences=table.differences,
-                    last=table.last,
+                    last=table.last, weight=tuple(map(int, self.weight)),
                 )
                 if indexed.square is not None:
                     square_operations = []
@@ -256,7 +256,9 @@ class RMSNormApproximation:
             operations = [*square_operations, *staircase_operations, *operations[-2:]]
         factor = self.weight_factor
         tail = None
-        if fuse_tail:
+        if indexed is not None and indexed.tail is not None:
+            operations = operations[:-2]
+        elif fuse_tail:
             tail = ExactNormTail(shape, self.scale, bounds.normalized_product, tuple(map(int, self.weight)),
                                  prefix, weight_factor=factor)
             operations = operations[:-2]
@@ -523,6 +525,8 @@ class NetworkSharedRMSNorm:
             inverse = await self._inverse(total, bounds)
         else:
             inverse = await self._evaluate_staircase(total, table)
+        if indexed is not None and indexed.tail is not None:
+            return await indexed.tail.run(self.party, value, inverse)
         inverse = runtime.broadcast_last(
             inverse, value.shape[-1], f"{self.prefix}.inverse_broadcast"
         )

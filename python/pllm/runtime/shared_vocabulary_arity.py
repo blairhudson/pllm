@@ -5,7 +5,6 @@ from math import prod
 
 import numpy as np
 
-from .shared_floor_pack import WIDE_ARITHMETIC_BITS
 from .shared_mpc import SharedMPCError, SharedTensor, ring_opening_payload_bytes
 from .shared_output import TokenShare
 from .shared_vocabulary import PrivateVocabularyPlan, VocabularySelection
@@ -18,6 +17,7 @@ class _Level:
     inputs: int
     arity: int
     span: int
+    comparison_bits: int
 
     @property
     def groups(self) -> int:
@@ -30,7 +30,7 @@ class _Level:
     @property
     def compare(self) -> tuple[str, tuple[int, int], int]:
         pairs = self.arity * (self.arity - 1) // 2
-        return f"{self.name}.compare", (self.groups, pairs), WIDE_ARITHMETIC_BITS
+        return f"{self.name}.compare", (self.groups, pairs), self.comparison_bits
 
     @property
     def rank(self) -> tuple[str, tuple[int, int], int]:
@@ -80,7 +80,8 @@ class MixedArityVocabularyPlan(PrivateVocabularyPlan):
         span = 1
         levels = []
         for index, arity in enumerate(self.arities):
-            levels.append(_Level(f"{operation}.{index}", self.candidates // span, arity, span))
+            levels.append(_Level(f"{operation}.{index}", self.candidates // span, arity, span,
+                                 self._comparison_bits(index)))
             span *= arity
         return tuple(levels)
 
@@ -105,10 +106,11 @@ class MixedArityVocabularyPlan(PrivateVocabularyPlan):
         source = party.preprocessing
         runtime, peer = party.runtime, party.peer
         admission = {slot.operation_id: slot for slot in source.wide_admission.slots}
-        floors, products = self.schedule(operation)
-        for name, shape, bits in floors:
-            if bits == WIDE_ARITHMETIC_BITS:
+        _, products = self.schedule(operation)
+        for level in self._levels(operation):
+            if level.arity == 2:
                 continue
+            name, shape, bits = level.rank
             slot = admission.get(name)
             if slot is None or (slot.shape, slot.bits, slot.low_bits) != (shape, bits, 0):
                 raise SharedMPCError("mixed-arity rank differs from admission")
@@ -170,7 +172,7 @@ class MixedArityVocabularyPlan(PrivateVocabularyPlan):
                 scores = scores.reshape(level.groups, level.arity)
                 earlier, later = np.triu_indices(level.arity, k=1)
                 losses_earlier = await negative(
-                    scores[:, earlier] - scores[:, later], level.compare, 2 * self.logit_bound,
+                    scores[:, earlier] - scores[:, later], level.compare, self._difference_bound(level.comparison_bits),
                 )
                 if level.arity == 2:
                     prefix = public_one - losses_earlier

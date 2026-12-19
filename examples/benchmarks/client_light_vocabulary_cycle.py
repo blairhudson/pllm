@@ -36,6 +36,20 @@ def main() -> None:
                         help="use packed split-byte comparisons on first N levels; requires --single-opening")
     parser.add_argument("--packed-split-two-exchange", action="store_true",
                         help="use two exchanges per split comparison; requires --split-selector-levels > 0")
+    parser.add_argument("--compact-splits", action="store_true",
+                        help="certify 14-bit differences for the packed selector prefix")
+    parser.add_argument("--packed-values", action="store_true",
+                        help="use packed 16-bit attention value floors; requires --interval-decoder")
+    parser.add_argument("--indexed-probability", action="store_true",
+                        help="index exact serial probability vectors; requires --interval-decoder")
+    parser.add_argument("--boolean-layers", type=int, nargs="+", default=(),
+                        help="zero-based layers using Boolean score selectors; requires --indexed-probability")
+    parser.add_argument("--norm-tail-sites", nargs="+", choices=("pre", "post", "both", "none"),
+                        help="joint RMSNorm tail sites per layer; requires --fused-decoder")
+    parser.add_argument("--carry-mlp", action="store_true",
+                        help="use exact carry circuits for eligible batched folded gates")
+    parser.add_argument("--step-exchange-target", type=int,
+                        help="minimize transformed keys under an exchange limit for every decision")
     parser.add_argument("--stream-refill", action="store_true",
                         help="pipeline offline delivery in the transformed arm; requires --single-opening")
     parser.add_argument("--transformed-only", action="store_true",

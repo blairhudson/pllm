@@ -11,7 +11,7 @@ from .shared_dpf import DpfReferenceError, pack_bit_shares, unpack_bit_shares
 from .shared_dpf_native import prepare_point_keys
 from .shared_indexed import IndexedLookup, IndexedPartyInventory
 from .shared_score_fusion import ScoreFusionInventory, ScoreFusionParty
-from .shared_mlp import NetworkGateFusion, SharedMLPWeights, _network_gate_plan, batched_linearized_projection
+from .shared_mlp import CARRY_GATE_FUSION, NetworkGateFusion, SharedMLPWeights, _network_gate_plan, batched_linearized_projection
 from .shared_mpc import (
     BeaverTripleShare,
     ExactSessionAdmission,
@@ -812,6 +812,13 @@ class NetworkSharedMLP:
         self, hidden: SharedTensor, *, hidden_bound: int, batch_gate_up: bool = False,
         gate_fusion: NetworkGateFusion | None = None,
     ) -> SharedTensor:
+        if gate_fusion == CARRY_GATE_FUSION:
+            from .shared_mlp_fusion import run_mlp_with_carry_floors
+
+            return await run_mlp_with_carry_floors(
+                self.party, self.weights, hidden, prefix=self.prefix,
+                hidden_bound=hidden_bound, batch_gate_up=batch_gate_up,
+            )
         try:
             scale = hidden.scale
             if scale < 2 or scale & (scale - 1):

@@ -5,6 +5,7 @@ from typing import Literal
 
 import numpy as np
 
+from .shared_carry_floor import CarryFloor
 from .shared_gate_fusion import GateFusion, gate_activation_slot
 from .shared_indexed import IndexedLookup
 from .shared_mpc import (
@@ -24,8 +25,10 @@ from .shared_projection_reuse import GateProjectionReuse
 
 NetworkGateFusion = GateFusion | Literal[
     "projection_interval", "projection_vector", "projection_product", "linearized_projection",
+    "linearized_projection_carry",
 ]
 PROJECTION_FUSIONS = ("projection_interval", "projection_vector", "projection_product")
+CARRY_GATE_FUSION = "linearized_projection_carry"
 
 
 @dataclass(frozen=True, slots=True)
@@ -97,6 +100,50 @@ def batched_linearized_projection(
     return matrix
 
 
+@dataclass(frozen=True, slots=True)
+class _MLPCarryPlan:
+    projection: PublicQuantizedMatrix
+    projection_floor: CarryFloor
+    product_floor: CarryFloor
+    scale: int
+
+    def products(self, prefix: str) -> dict[str, tuple[int, ...]]:
+        return {
+            **self.projection_floor.products(),
+            f"{prefix}.gate_product": self.product_floor.shape,
+            **self.product_floor.products(),
+        }
+
+
+def _mlp_carry_plan(
+    weights: SharedMLPWeights, shape: tuple[int, ...], *,
+    hidden_bound: int, scale: int, prefix: str, batch_gate_up: bool,
+) -> _MLPCarryPlan:
+    gate, up = weights.gate_matrix, weights.up_matrix
+    if (
+        not prefix or _shape(shape)[-1] != gate.coefficients.shape[1]
+        or type(hidden_bound) is not int or hidden_bound <= 0
+        or type(scale) is not int or scale < 2 or scale & (scale - 1)
+        or batch_gate_up is not True or up.scale <= 1
+    ):
+        raise SharedMPCError("carry MLP requires eligible batched folded gate and up projections")
+    linearized = linearized_gate_projection(gate, hidden_bound, scale)
+    if linearized is None or gate.output_bound(hidden_bound) > scale:
+        raise SharedMPCError("carry MLP requires eligible batched folded gate and up projections")
+    matrix = batched_linearized_projection(linearized, up, hidden_bound)
+    lanes = int(gate.coefficients.shape[0])
+    projection_floor = CarryFloor(
+        f"{prefix}.gate_up_linearized", (*shape[:-1], 2 * lanes),
+        matrix.scale.bit_length() - 1, matrix.scaled_bound(hidden_bound),
+    )
+    product_floor = CarryFloor(
+        f"{prefix}.product", (*shape[:-1], lanes), scale.bit_length() - 1,
+        linearized.output_bound(hidden_bound) * up.output_bound(hidden_bound),
+    )
+    weights.down_matrix.scaled_bound(-(-product_floor.signed_bound // scale))
+    return _MLPCarryPlan(matrix, projection_floor, product_floor, scale)
+
+
 def _network_gate_plan(
     weights: SharedMLPWeights, shape: tuple[int, ...], *,
     hidden_bound: int, scale: int, prefix: str, method: NetworkGateFusion | None,
@@ -149,6 +196,16 @@ def network_mlp_schedule(
     ):
         raise SharedMPCError("network shared MLP schedule geometry or scales are invalid")
     floors = []
+    if gate_fusion == CARRY_GATE_FUSION:
+        carry = _mlp_carry_plan(
+            weights, shape, hidden_bound=hidden_bound, scale=scale, prefix=prefix, batch_gate_up=batch_gate_up,
+        )
+        down = weights.down_matrix
+        if down.scale > 1:
+            floors.append((f"{prefix}.down_quantize.truncate", (*shape[:-1], down.coefficients.shape[0]),
+                           down.scale.bit_length() - 1))
+        return floors, carry.products(prefix), None
+
     lookup, reuse, linearized = _network_gate_plan(
         weights, shape, hidden_bound=hidden_bound, scale=scale, prefix=prefix, method=gate_fusion,
     )

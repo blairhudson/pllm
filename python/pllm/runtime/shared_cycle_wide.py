@@ -45,7 +45,6 @@ from .shared_wide import (
     _ARITHMETIC_DCF_METHODS,
     _COMPACT_PACKED_CONTROLS,
     _DIRECT_METHODS,
-    _LIMB,
     _PACKED,
     _PACKED_SPLIT_METHODS,
     _PREDICATES,
@@ -241,10 +240,12 @@ def _decode_wide_body(cursor, inventory, slots, triples, budget):
             boolean, ring = bits(shape_bits), words(shape_bits)
             product_share = words(shape) if slot.method == PACKED_SPLIT_TWO_EXCHANGE_METHOD else None
             keys = tuple(
-                key(f"{name}.{lane}.{predicate}", _LIMB, slot.method in _PACKED_SPLIT_METHODS)
+                key(f"{name}.{lane}.{predicate}", slot.low_bits, slot.method in _PACKED_SPLIT_METHODS)
                 for lane in range(prod(shape)) for predicate in _PREDICATE_NAMES
             )
-            mask = _WideMask(*identity, budget, value, shifted, sign, boolean, ring, keys, product_share=product_share)
+            mask = _WideMask(
+                *identity, budget, value, shifted, sign, boolean, ring, keys, product_share=product_share, bits=slot.bits,
+            )
             try:
                 inventory._stage_wide(mask)
             except BaseException:

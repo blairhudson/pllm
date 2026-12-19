@@ -178,7 +178,9 @@ class ScoreFloorFusion:
         object.__setattr__(self, "_output_bits", max(1, output_bits))
         boolean = None
         if self.encoding == "boolean_selectors":
-            if bits > MAX_PACKED_SCORE_BITS or not 1 <= output_bits <= 64 or self.conversion_bits > _MAX_OPENINGS:
+            # Boolean gates are bounded by the word width, not by the
+            # exponential leaf enumeration of the packed-point evaluator.
+            if not 1 <= output_bits <= 64 or self.conversion_bits > _MAX_OPENINGS:
                 raise SharedMPCError("Boolean score fusion exceeds the domain or bit-conversion limit")
             low_bits = min(scale.bit_length() - 1, bits - 1)
             boolean = BooleanScoreSelectors(bits, low_bits, tuple(threshold for threshold, _ in changes))

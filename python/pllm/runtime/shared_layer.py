@@ -3,19 +3,25 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Literal
 
 import numpy as np
 
 from .shared_attention import NetworkSharedKVAttention, SharedKVAttentionPlan
 from .shared_indexed import IntervalIndexedLookup
-from .shared_mlp import PROJECTION_FUSIONS, NetworkGateFusion, SharedMLPWeights, network_mlp_schedule
+from .shared_mlp import CARRY_GATE_FUSION, PROJECTION_FUSIONS, NetworkGateFusion, SharedMLPWeights, network_mlp_schedule
 from .shared_mpc import PublicQuantizedMatrix, SharedMPCError, SharedTensor
 from .shared_norm import NetworkSharedRMSNorm, RMSNormApproximation
-from .shared_norm_fusion import RMSNormLookupMethod, check_norm_lookup_method
+from .shared_norm_fusion import RMSNormLookupMethod, check_norm_lookup_method, uses_square_lookup
 from .shared_party import NetworkSharedMLP, SharedComputeParty, SharedMLPBounds
 from .shared_periodic import _PeriodicLayer
 from .shared_prefix import NetworkSharedPrefixAttention, PREFIX_ROWS
 from .shared_qkv_projection import CandidateQKV
+
+
+_LayerNormLookupMethod = RMSNormLookupMethod | Literal[
+    "square_inverse_pre_tail_interval", "square_inverse_post_tail_interval",
+]
 
 
 @dataclass(frozen=True, slots=True)
@@ -34,7 +40,7 @@ class SharedLayerPlan:
     reuse_attention: bool = False
     compact_norm_staircase: bool = False
     fuse_norm_tail: bool = False
-    norm_lookup: RMSNormLookupMethod | None = None
+    norm_lookup: _LayerNormLookupMethod | None = None
     gate_fusion: NetworkGateFusion | None = None
 
     def __post_init__(self):
@@ -65,10 +71,12 @@ class SharedLayerPlan:
             raise SharedMPCError("compact RMSNorm staircase requires staircase normalization")
         if type(self.fuse_norm_tail) is not bool:
             raise SharedMPCError("RMSNorm tail fusion flag must be Boolean")
-        check_norm_lookup_method(self.norm_lookup, staircase=self.staircase_norm)
+        check_norm_lookup_method(self._norm_lookup("pre"), staircase=self.staircase_norm)
+        check_norm_lookup_method(self._norm_lookup("post"), staircase=self.staircase_norm)
         if self.gate_fusion is not None and (type(self.gate_fusion) is not str
                                                or self.gate_fusion not in (
-                                                   "dense", "interval", "linearized_projection", *PROJECTION_FUSIONS,
+                                                   "dense", "interval", "linearized_projection", CARRY_GATE_FUSION,
+                                                   *PROJECTION_FUSIONS,
                                                )):
             raise SharedMPCError("unsupported shared layer gate fusion")
 
@@ -100,13 +108,20 @@ class SharedLayerPlan:
         second = self.before_mlp.bounds(residual, refine_inverse=True)
         return normalized, attended, residual, second.weight_product // a.scale + 1
 
+    def _norm_lookup(self, site: Literal["pre", "post"]) -> RMSNormLookupMethod | None:
+        if self.norm_lookup == "square_inverse_pre_tail_interval":
+            return "square_inverse_tail_interval" if site == "pre" else "square_inverse_interval"
+        if self.norm_lookup == "square_inverse_post_tail_interval":
+            return "square_inverse_tail_interval" if site == "post" else "square_inverse_interval"
+        return self.norm_lookup
+
     @property
     def output_bound(self) -> int:
         _, _, residual, normalized = self.bounds
         return residual + SharedMLPBounds.for_weights(self.mlp, normalized, self.attention.scale).output
 
     def _mlp_execution_bound(self, residual: int, normalized: int) -> int:
-        if self.gate_fusion not in (*PROJECTION_FUSIONS, "linearized_projection") or not self.staircase_norm:
+        if self.gate_fusion not in (*PROJECTION_FUSIONS, "linearized_projection", CARRY_GATE_FUSION) or not self.staircase_norm:
             return normalized
         staircase_bound = self.before_mlp.staircase_output_bound(
             residual, compact_staircase=self.compact_norm_staircase
@@ -131,23 +146,26 @@ class SharedLayerPlan:
         rows = PREFIX_ROWS if shared_prefix else (batch, stop - start)
         floors, products = [], {}
 
-        def norm(name, approximation, bound):
+        def norm(site, approximation, bound):
+            name = f"{base}.{site}"
+            lookup_method = self._norm_lookup(site)
             norm_shape = (*rows, approximation.weight.size)
             floors.extend(approximation.exact_truncation_schedule(
                 norm_shape, bound, prefix=name, refine_inverse=True, staircase=self.staircase_norm,
                 compact_staircase=self.compact_norm_staircase, fuse_tail=self.fuse_norm_tail,
-                lookup_method=self.norm_lookup, lookups=lookups,
+                lookup_method=lookup_method, lookups=lookups,
             ))
-            if self.norm_lookup != "square_inverse_interval":
+            if not uses_square_lookup(lookup_method):
                 products[f"{name}.square"] = norm_shape
-            products[f"{name}.normalize"] = norm_shape
+            if lookup_method != "square_inverse_tail_interval":
+                products[f"{name}.normalize"] = norm_shape
             if not self.staircase_norm:
                 for stage in ("square", "statistic", "update"):
                     products[f"{name}.newton_{stage}"] = (*rows, 1)
 
         normalized, _, residual, mlp_bound = self.bounds
         if not preprojected_qkv:
-            norm(f"{base}.pre", self.before_attention if _periodic is None else _periodic.before_attention,
+            norm("pre", self.before_attention if _periodic is None else _periodic.before_attention,
                  self.input_bound)
         for op in self.attention.operations(
             prefix, batch=batch, query_tokens=stop - start, key_tokens=stop, hidden_bound=normalized,
@@ -172,7 +190,7 @@ class SharedLayerPlan:
             floors.append((f"{base}.out.truncate", (*rows, output.coefficients.shape[0]),
                            output.scale.bit_length() - 1))
         post = self.before_mlp if _periodic is None else _periodic.before_mlp
-        norm(f"{base}.post", post, residual)
+        norm("post", post, residual)
         shifts, pairs, gate = network_mlp_schedule(
             self.mlp if _periodic is None else _periodic.mlp, (*rows, post.weight.size),
             hidden_bound=self._mlp_execution_bound(residual, mlp_bound),
@@ -223,15 +241,16 @@ class NetworkSharedLayer:
         return await self._run(hidden, position=position)
 
     async def _norm(
-        self, name: str, approximation: RMSNormApproximation, value: SharedTensor, bound: int,
+        self, base: str, site: Literal["pre", "post"],
+        approximation: RMSNormApproximation, value: SharedTensor, bound: int,
     ) -> SharedTensor:
         plan, periodic = self.plan, self._periodic
         if periodic is not None:
             value = periodic.select(value)
         return await NetworkSharedRMSNorm(
-            self.party, approximation, prefix=name, refine_inverse=True, staircase=plan.staircase_norm,
+            self.party, approximation, prefix=f"{base}.{site}", refine_inverse=True, staircase=plan.staircase_norm,
             compact_staircase=plan.compact_norm_staircase, fuse_tail=plan.fuse_norm_tail,
-            lookup_method=plan.norm_lookup,
+            lookup_method=plan._norm_lookup(site),
         ).run(value, signed_bound=bound)
 
     async def _run(
@@ -261,7 +280,7 @@ class NetworkSharedLayer:
             normalized, attended, residual, mlp_bound = plan.bounds
             if preprojected_qkv is None:
                 pre = plan.before_attention if periodic is None else periodic.before_attention
-                x = await self._norm(f"{base}.pre", pre, hidden, plan.input_bound)
+                x = await self._norm(base, "pre", pre, hidden, plan.input_bound)
                 if periodic is not None:
                     x = periodic.expand(x)
                 heads = await self.attention.run(x, position=position, hidden_bound=normalized)
@@ -284,7 +303,7 @@ class NetworkSharedLayer:
                 projected = periodic.expand(projected)
             skip = party.runtime.add(hidden, projected, f"{base}.skip")
             post = plan.before_mlp if periodic is None else periodic.before_mlp
-            x = await self._norm(f"{base}.post", post, skip, residual)
+            x = await self._norm(base, "post", post, skip, residual)
             mlp = plan.mlp if periodic is None else periodic.mlp
             delta = await NetworkSharedMLP(party, mlp, prefix=f"{base}.mlp").run(
                 x, hidden_bound=plan._mlp_execution_bound(residual, mlp_bound),

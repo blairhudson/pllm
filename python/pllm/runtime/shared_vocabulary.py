@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import hashlib
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from math import prod
 from typing import Literal
 
@@ -19,9 +19,10 @@ from .shared_vocabulary_compare import FastVocabularyInventory, VocabularyCompar
 from .shared_vocabulary_moves import CompressedVocabularyMoves, VocabularyMoveLayout
 from .shared_vocabulary_winner_moves import WINNER_MOVE_LEVELS, VocabularyWinnerMove
 from .shared_wide import (
-    PACKED_SPLIT_METHOD, PACKED_SPLIT_TWO_EXCHANGE_METHOD, WideComputeParty, WidePreprocessingInventory,
+    PACKED_SPLIT_COMPACT_BITS, PACKED_SPLIT_METHOD, PACKED_SPLIT_TWO_EXCHANGE_METHOD,
+    WideComputeParty, WidePreprocessingInventory,
     _ARITHMETIC_DCF_METHODS,
-    _LIMB, _split_payload_bytes,
+    _split_payload_bytes,
 )
 
 
@@ -49,6 +50,9 @@ class PrivateVocabularyPlan:
     ``split_selector_levels`` overrides the first N single-opening comparison
     batches, including winner-move batches, with exact packed split-byte floors.
     ``packed_split_two_exchange`` cuts that overhead to one exchange per split level.
+    ``split_comparison_bound`` enables 14-bit floors on the packed split prefix.
+    It must bound the absolute difference between any two input logits; a
+    feedback plan verifies this contract from its complete public output head.
     ``parallel_winner_moves`` replaces the final five binary levels with two
     batched winner moves. It requires the associated indexed lookup slots.
     """
@@ -65,6 +69,7 @@ class PrivateVocabularyPlan:
     split_selector_levels: int = 0
     packed_split_two_exchange: bool = False
     parallel_winner_moves: bool = False
+    split_comparison_bound: int | None = field(default=None, kw_only=True)
 
     def __post_init__(self) -> None:
         rows = self.embeddings
@@ -96,6 +101,12 @@ class PrivateVocabularyPlan:
             raise SharedMPCError("private vocabulary logit differences must fit the exact signed floor gap")
         if self.single_opening and 2 * self.logit_bound >= 1 << WIDE_ARITHMETIC_BITS:
             raise SharedMPCError("private vocabulary single opening requires logit differences below 2**16")
+        if self.split_comparison_bound is not None and (
+            type(self.split_comparison_bound) is not int
+            or not 0 < self.split_comparison_bound < 1 << PACKED_SPLIT_COMPACT_BITS
+            or not 0 < self.split_selector_levels <= self._binary_levels
+        ):
+            raise SharedMPCError("compact split comparison requires a strict difference bound and a split prefix")
         if type(self.embedding_scale) is not int or self.embedding_scale <= 0:
             raise SharedMPCError("private vocabulary embedding scale must be positive")
         if self.algorithm not in ("tree", "radix_fss"):
@@ -135,6 +146,8 @@ class PrivateVocabularyPlan:
             fields["compressed_moves"] = True
         if self.split_selector_levels:
             fields["split_selector_levels"] = self.split_selector_levels
+        if self.split_comparison_bound is not None:
+            fields["split_comparison_bound"] = self.split_comparison_bound
         if self.packed_split_two_exchange:
             fields["packed_split_two_exchange"] = True
         if self.parallel_winner_moves:
@@ -193,11 +206,22 @@ class PrivateVocabularyPlan:
         """Return the typed lookup slots to admit with this step."""
         return tuple(stage.lookup for stage in self._winner_moves(operation))
 
+    def _comparison_bits(self, level: int) -> int:
+        if not self.single_opening:
+            return (2 * self.logit_bound).bit_length()
+        if self.split_comparison_bound is not None and level < self.split_selector_levels:
+            return PACKED_SPLIT_COMPACT_BITS
+        return WIDE_ARITHMETIC_BITS
+
+    def _difference_bound(self, bits: int) -> int:
+        if bits == PACKED_SPLIT_COMPACT_BITS and self.split_comparison_bound is not None:
+            return self.split_comparison_bound
+        return 2 * self.logit_bound
+
     def _comparison_geometry(self, operation: str) -> list[tuple[str, tuple[int, int], int]]:
         if not isinstance(operation, str) or not operation or len(operation.encode()) > 96:
             raise SharedMPCError("private vocabulary operation prefix is invalid")
-        bits = WIDE_ARITHMETIC_BITS if self.single_opening else (2 * self.logit_bound).bit_length()
-        geometry = [(f"{operation}.{level}.compare", (self.candidates >> (level + 1), 1), bits)
+        geometry = [(f"{operation}.{level}.compare", (self.candidates >> (level + 1), 1), self._comparison_bits(level))
                     for level in range(self._binary_levels)]
         geometry.extend(stage.comparison for stage in self._winner_moves(operation))
         return geometry
@@ -243,7 +267,7 @@ class PrivateVocabularyPlan:
             slot = slots.get(name)
             if level < self.split_selector_levels:
                 if (slot is None or slot.method != split_method
-                        or (slot.shape, slot.bits, slot.low_bits) != (shape, bits, _LIMB)):
+                         or (slot.shape, slot.bits, slot.low_bits) != (shape, bits, bits // 2)):
                     raise SharedMPCError("private vocabulary split comparison differs from admission")
                 source._require_wide(name, shape, bits)
                 if (prod(shape) > party.max_opening_elements
@@ -355,7 +379,7 @@ class PrivateVocabularyPlan:
                 # the original signed difference still floors to -1 or 0.
                 diff = share(compare, left - right, 1 << bits)
                 if fast is None:
-                    sign = await party.truncate(diff, compare, bits=bits, signed_bound=2 * self.logit_bound)
+                    sign = await party.truncate(diff, compare, bits=bits, signed_bound=self._difference_bound(bits))
                 else:
                     sign = await fast.floor(party, diff, fast_slots[level], signed_bound=2 * self.logit_bound)
                 choose_right = runtime.mul_public(sign, -1, f"{move}.choice")

@@ -215,7 +215,7 @@ def test_split_selector_prefix_is_bound_and_charged_before_issue():
             replace(plan, split_selector_levels=levels)
     floors, _ = plan.schedule(_OPERATION)
     prefix = frozenset(name for name, _, _ in floors[:2])
-    with pytest.raises(SharedMPCError, match="scheduled 16-bit floors"):
+    with pytest.raises(SharedMPCError, match="scheduled 14- or 16-bit floors"):
         _prepare(plan, packed_split_operations=prefix | {"unknown"})
     # Six split comparisons at 147 B, one ordinary arithmetic comparison at 424 B.
     keys = 6 * 147 + 424

@@ -5,6 +5,7 @@ from dataclasses import dataclass, field
 import numpy as np
 
 from .shared_attention_bounds import score_coefficient
+from .shared_attention_capacity import SerialAttentionProbability
 from .shared_attention_group import _EqualFeedbackAttentionGroup
 from .shared_attention_reuse import PREFIX_ROWS, PrefixAttentionRows
 from .shared_indexed import IndexedLookup, IntervalIndexedLookup
@@ -130,16 +131,18 @@ def _validate_score_method(method: str) -> None:
 
 _FEEDBACK_ENCODINGS = {"packed_feedback": "packed_point", "boolean_feedback": "boolean_selectors"}
 SCORE_FUSION_ENCODINGS = ("interval", *_FEEDBACK_ENCODINGS.values(), *_FEEDBACK_ENCODINGS)
+_SERIAL_BOOLEAN_ENCODING = "boolean_serial"
 
 
 def _validate_probability_method(method: str, reciprocal_method: str, score_method: str, encoding: str) -> None:
     if (encoding not in ("interval", *_FEEDBACK_ENCODINGS.values())
             or (encoding != "interval" and score_method != "fusion")):
         raise SharedMPCError("score fusion encoding requires a supported fusion method")
-    if encoding == "boolean_selectors" and method != "indexed_vector":
+    indexed = method in ("indexed_vector", "serial_indexed")
+    if encoding == "boolean_selectors" and not indexed:
         raise SharedMPCError("Boolean score selectors require indexed probability")
-    if method not in ("floor", "indexed_vector") or (
-        method == "indexed_vector" and (reciprocal_method != "indexed" or score_method != "fusion")
+    if method not in ("floor", "indexed_vector", "serial_indexed") or (
+        indexed and (reciprocal_method != "indexed" or score_method != "fusion")
     ):
         raise SharedMPCError("indexed probability requires indexed reciprocal and score fusion")
 
@@ -148,7 +151,7 @@ def _score_fusion_options(encoding: str, probability_method: str) -> dict:
     options = {}
     if encoding != "interval":
         options["encoding"] = encoding
-    if probability_method == "indexed_vector":
+    if probability_method in ("indexed_vector", "serial_indexed"):
         options["selector_outputs"] = True
     return options
 
@@ -165,7 +168,10 @@ class _ScoreBounds:
 
     @classmethod
     def build(cls, scale: int, width: int, query_bound: int, key_bound: int) -> _ScoreBounds:
-        raw = query_bound * key_bound * width
+        return cls.from_raw(scale, width, query_bound * key_bound * width)
+
+    @classmethod
+    def from_raw(cls, scale: int, width: int, raw: int) -> _ScoreBounds:
         coefficient = score_coefficient(scale, width)
         scaled = (raw // scale + 1) * coefficient
         score = scaled // scale + 1
@@ -293,7 +299,7 @@ class NetworkSharedAttention:
             or score_method != "fusion" or reciprocal_method != "indexed"
         )):
             raise SharedMPCError("prompt QK pruning requires certified compact feedback scores")
-        if probability_method == "indexed_vector" and _public_feedback_scores is not None:
+        if probability_method != "floor" and _public_feedback_scores is not None:
             raise SharedMPCError("indexed probability requires private per-entry score fusion")
         self.party = party
         self.scale = scale
@@ -362,14 +368,20 @@ class NetworkSharedAttention:
         ):
             method = f"attention {self.score_method}" if self.score_method != "standard" else "reciprocal lookup"
             raise SharedMPCError(f"{method} requires integer signed bounds")
-        bounds = _ScoreBounds.build(self.scale, width, query_bound, key_bound)
+        serial_probability = self.probability_method == "serial_indexed"
+        if serial_probability:
+            if prefix_rows is not None or query_tokens != 1 or self.fused_raw_bound is None:
+                raise SharedMPCError("serial indexed probability requires one causal query and a certified raw bound")
+            bounds = _ScoreBounds.from_raw(self.scale, width, self.fused_raw_bound)
+        else:
+            bounds = _ScoreBounds.build(self.scale, width, query_bound, key_bound)
         if zero_square:
             bounds.require_zero_square(self.scale)
         fusion = None
         if self.score_method == "fusion":
             if self.party.score_fusion is None:
                 raise SharedMPCError("score fusion requires admitted material")
-            if prefix_rows is None and (
+            if prefix_rows is None and not serial_probability and (
                 self.score_fusion_encoding != "interval" or self.probability_method != "floor"
             ):
                 raise SharedMPCError("serial score fusion requires interval scores and ordinary probability floors")
@@ -401,13 +413,18 @@ class NetworkSharedAttention:
                 ),
             )
             if isinstance(lookup, IndexedLookup):
-                if self.probability_method == "indexed_vector":
+                if serial_probability:
+                    lookup = SerialAttentionProbability.build(self.prefix, fusion, lookup, value_bound=value_bound)
+                    if lookup.lookup is not None:
+                        self.party.check_indexed_lookup(lookup.lookup)
+                elif self.probability_method == "indexed_vector":
                     lookup = IndexedProbability.from_reciprocal(
                         lookup, alphabet=fusion.score_alphabet, prefix=self.prefix, positions=prefix_rows,
                     )
                 elif self._compact_indexed or self.reciprocal_method == "indexed_interval":
                     lookup = IntervalIndexedLookup.from_dense(lookup)
-                self.party.check_indexed_lookup(lookup.lookup if isinstance(lookup, IndexedProbability) else lookup)
+                if not serial_probability:
+                    self.party.check_indexed_lookup(lookup.lookup if isinstance(lookup, IndexedProbability) else lookup)
             else:
                 lookup.check_peer(self.party, f"{self.prefix}.inverse_lookup")
         if heads != kv_heads:
@@ -447,7 +464,7 @@ class NetworkSharedAttention:
         equal_group = None
         selectors = None
         if fusion is not None:
-            if isinstance(lookup, IndexedProbability):
+            if isinstance(lookup, (IndexedProbability, SerialAttentionProbability)):
                 exponential, selectors = await self.party.score_fusion.evaluate_with_selectors(fusion, scores)
             elif self._public_feedback_scores is None:
                 exponential = await self.party.score_fusion.evaluate(fusion, scores)
@@ -472,7 +489,7 @@ class NetworkSharedAttention:
             exponential = _local_tensor(result, result.tensor_id, values)
         return await self._weighted_sum(
             exponential, value, bounds, value_bound, lookup, prefix_rows=prefix_rows, equal_group=equal_group,
-            selectors=selectors,
+            selectors=selectors, kv_heads=kv_heads,
         )
 
     async def _polynomial(
@@ -534,15 +551,18 @@ class NetworkSharedAttention:
 
     async def _weighted_sum(
         self, exponential: SharedTensor, value: SharedTensor, bounds: _ScoreBounds,
-        value_bound: int, lookup: ReciprocalLookup | IndexedLookup | IndexedProbability | None, *,
+        value_bound: int, lookup: ReciprocalLookup | IndexedLookup | IndexedProbability | SerialAttentionProbability | None, *,
         prefix_rows: PrefixAttentionRows | None,
         equal_group: _EqualFeedbackAttentionGroup | None = None,
         selectors: SharedTensor | None = None,
+        kv_heads: int,
     ) -> SharedTensor:
         runtime = self.party.runtime
         bits = self.scale.bit_length() - 1
         probability_bits = self.probability_scale.bit_length() - 1
         key_tokens, width = value.shape[-2:]
+        if isinstance(lookup, SerialAttentionProbability) and lookup.lookup is None:
+            return await lookup.singleton_value(self.party, value, selectors, kv_heads=kv_heads, value_bound=value_bound)
         denominator_terms = exponential
         if equal_group is not None:
             denominator_terms = runtime.mul_public_tensor(
@@ -550,7 +570,7 @@ class NetworkSharedAttention:
             )
         denominator = runtime.sum_axis(denominator_terms, -1, f"{self.prefix}.denominator", keepdims=True)
         inverse_bound = 2 * self.probability_scale + 2
-        if isinstance(lookup, IndexedProbability):
+        if isinstance(lookup, (IndexedProbability, SerialAttentionProbability)):
             probability = await lookup.evaluate(self.party, denominator, selectors)
         else:
             if lookup is None:
@@ -601,7 +621,8 @@ class NetworkSharedAttention:
             weighted,
             f"{self.prefix}.value_truncate",
             bits=probability_bits,
-            signed_bound=probability_bound * value_bound * key_tokens,
+            signed_bound=(lookup.mass_bound if isinstance(lookup, SerialAttentionProbability)
+                          else probability_bound * key_tokens) * value_bound,
         )
 
     async def _newton_inverse(
@@ -728,7 +749,9 @@ class SharedKVAttentionPlan:
         )
 
     def score_encoding_for(self, key_tokens: int) -> str:
-        """Spend one opening on the initial pair, then save keys on longer prefixes."""
+        """Use the interval format on the initial serial row or prefix pair."""
+        if self.score_fusion_encoding == _SERIAL_BOOLEAN_ENCODING and self.probability_method == "serial_indexed":
+            return "interval" if key_tokens == 1 else "boolean_selectors"
         if self.score_fusion_encoding in _FEEDBACK_ENCODINGS:
             return "interval" if key_tokens == 2 else _FEEDBACK_ENCODINGS[self.score_fusion_encoding]
         return self.score_fusion_encoding
@@ -785,6 +808,9 @@ class SharedKVAttentionPlan:
         bits, probability_bits = self.scale.bit_length() - 1, self.probability_scale.bit_length() - 1
         projection_bits = self.projection.scale.bit_length() - 1
         lookup = None
+        serial_probability = self.probability_method == "serial_indexed"
+        if serial_probability and (reuse_attention or query_tokens != 1):
+            raise SharedMPCError("serial indexed probability requires one causal query")
         zero_square = self.score_method in ("zero_square", "fusion")
         if self.score_method != "standard" or self.reciprocal_method != "newton":
             if kv_hidden_bound is None:
@@ -793,9 +819,12 @@ class SharedKVAttentionPlan:
                     or not 0 < hidden_bound <= kv_hidden_bound):
                 method = f"attention {self.score_method}" if self.score_method != "standard" else "reciprocal lookup"
                 raise SharedMPCError(f"{method} requires positive hidden and KV bounds")
-            query_bound = self.projection.output_bound(hidden_bound)
             kv_bound = self.projection.output_bound(kv_hidden_bound)
-            bounds = _ScoreBounds.build(self.scale, self.width, query_bound, kv_bound)
+            if serial_probability:
+                bounds = _ScoreBounds.from_raw(self.scale, self.width, self.fused_raw_bound(hidden_bound, kv_hidden_bound))
+            else:
+                query_bound = self.projection.output_bound(hidden_bound)
+                bounds = _ScoreBounds.build(self.scale, self.width, query_bound, kv_bound)
             if zero_square:
                 bounds.require_zero_square(self.scale)
             if self.reciprocal_method != "newton":
@@ -831,7 +860,9 @@ class SharedKVAttentionPlan:
             append(f"qk.{index}", tile)
         if self.score_method == "fusion":
             encoding = self.score_encoding_for(key_tokens)
-            if not reuse_attention and (encoding != "interval" or self.probability_method != "floor"):
+            if not reuse_attention and not serial_probability and (
+                encoding != "interval" or self.probability_method != "floor"
+            ):
                 raise SharedMPCError("serial score fusion requires interval scores and ordinary probability floors")
             raw_bound = self.fused_raw_bound(hidden_bound, kv_hidden_bound) if reuse_attention else bounds.raw
             slot = ScoreFloorFusion(
@@ -854,7 +885,20 @@ class SharedKVAttentionPlan:
             if not fuse_half_square:
                 append("square_truncate", score, bits)
             append("half_truncate", score, bits + int(fuse_half_square))
-        if self.probability_method == "indexed_vector":
+        if serial_probability:
+            probability = SerialAttentionProbability.build(
+                f"{base}.attention", slot, lookup, value_bound=kv_bound,
+            )
+            if probability.lookup is None:
+                operations.extend(SharedAttentionOperation(*op) for op in probability.singleton_schedule(
+                    kv_heads=self.kv_heads, width=self.width, value_bound=kv_bound,
+                ))
+                return tuple(operations)
+            indexed = probability.lookup
+            operations.append(SharedAttentionOperation(indexed.operation_id, indexed.shape, indexed=indexed))
+            if probability.selection_shape is not None:
+                operations.append(SharedAttentionOperation(probability.selection_operation, probability.selection_shape))
+        elif self.probability_method == "indexed_vector":
             vector = IndexedProbability.from_reciprocal(
                 lookup, alphabet=slot.score_alphabet, prefix=f"{base}.attention", positions=prefix_rows,
             )
@@ -920,6 +964,7 @@ class NetworkSharedKVAttention:
         self._busy = False
         self._projected_rows = 0
         self._kv_bound = 0
+        self._kv_hidden_bound = 0
         self._qkv_input_repeats = _qkv_input_repeats
 
     def _require_active(self) -> None:
@@ -978,6 +1023,9 @@ class NetworkSharedKVAttention:
         ):
             raise SharedMPCError("shared KV attention input geometry or bound is invalid")
         batch, rows, _ = value.shape
+        serial_probability = plan.probability_method == "serial_indexed"
+        if serial_probability and rows != 1:
+            raise SharedMPCError("serial indexed probability requires one causal query")
         stop = position + rows
         if stop > self._cache.maximum_tokens:
             raise SharedMPCError("shared KV cache token budget exceeded")
@@ -1010,6 +1058,8 @@ class NetworkSharedKVAttention:
             query, key, value = tensors
             self._cache.append(key, value, position=position)
             self._kv_bound = max(self._kv_bound, bound)
+            if serial_probability:
+                self._kv_hidden_bound = max(self._kv_hidden_bound, hidden_bound)
             attention = NetworkSharedAttention(
                 self.party, scale=plan.scale, prefix=f"{base}.attention",
                 probability_scale=plan.probability_scale,
@@ -1018,6 +1068,7 @@ class NetworkSharedKVAttention:
                 reduced_rounds=plan.reduced_rounds,
                 reciprocal_method=plan.reciprocal_method,
                 score_method=plan.score_method,
+                fused_raw_bound=plan.fused_raw_bound(hidden_bound, self._kv_hidden_bound) if serial_probability else None,
                 score_fusion_encoding=plan.score_encoding_for(stop),
                 probability_method=plan.probability_method,
             )

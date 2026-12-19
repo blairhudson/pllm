@@ -8,6 +8,7 @@ from dataclasses import asdict, dataclass, field, replace
 
 import numpy as np
 
+from .shared_attention_capacity import check_packed_attention_floors
 from .shared_embedding_precompute import _PublicEmbeddingPrecompute
 from .shared_indexed import IndexedLookup, IndexedLookupSchedule
 from .shared_layer import NetworkSharedLayer, SharedLayerPlan
@@ -18,6 +19,7 @@ from .shared_score_fusion import ScoreFloorFusion, ScoreFusionSchedule
 from .shared_session import SessionStatus
 from .shared_vocabulary import PrivateVocabularyPlan
 from .shared_vocabulary_compare import FastVocabularyInventory, VocabularyComparison
+from .shared_vocabulary_split import verify_split_comparison_bound
 
 
 @dataclass(frozen=True, slots=True, eq=False)
@@ -27,6 +29,7 @@ class VocabularyFeedbackPlan:
     head_weight: np.ndarray
     decisions: int
     precompute_embeddings: bool = False
+    packed_attention_values: bool = field(default=False, kw_only=True)
     _continued_selection: PrivateVocabularyPlan | None = field(init=False, default=None, repr=False)
     _projection_fingerprint: str | None = field(init=False, default=None, repr=False)
 
@@ -43,6 +46,12 @@ class VocabularyFeedbackPlan:
             self.precompute_embeddings and self.vocabulary.algorithm != "radix_fss"
         ):
             raise SharedMPCError("vocabulary feedback precomputation requires radix FSS selection")
+        if type(self.packed_attention_values) is not bool or (self.packed_attention_values and (
+            not self.vocabulary.single_opening
+            or (self.vocabulary.split_selector_levels and not self.vocabulary.packed_split_two_exchange)
+            or any(layer.attention.probability_scale != 1 << 16 for layer in self.layers)
+        )):
+            raise SharedMPCError("packed attention values require compatible 16-bit wide delivery")
         first = self.layers[0]
         if type(self.decisions) is not int or not 1 <= self.decisions <= min(p.capacity for p in self.layers):
             raise SharedMPCError("vocabulary feedback decisions exceed resident capacity")
@@ -65,6 +74,7 @@ class VocabularyFeedbackPlan:
         if max_l1 * bound > self.vocabulary.logit_bound:
             raise SharedMPCError("vocabulary output head exceeds the committed logit bound")
         object.__setattr__(self, "head_weight", np.frombuffer(weight.tobytes(), dtype=np.int8).reshape(weight.shape))
+        verify_split_comparison_bound(self.vocabulary, self.head_weight, hidden_bound=bound)
         if self.precompute_embeddings and self.decisions > 1:
             table = _PublicEmbeddingPrecompute.compile(embeddings, first)
             selection = replace(self.vocabulary, projected_embeddings=np.asarray(table.qkv, dtype=np.int64))
@@ -84,6 +94,8 @@ class VocabularyFeedbackPlan:
                       head_weight=self.head_weight, decisions=self.decisions)
         if self._projection_fingerprint is not None:
             fields["embedding_precompute"] = self._projection_fingerprint
+        if self.packed_attention_values:
+            fields["packed_attention_values"] = "packed_split_two_exchange"
         return json.dumps(
             ["pllm.private_vocabulary_feedback.v1", fields],
             sort_keys=True, separators=(",", ":"), default=np.ndarray.tolist,
@@ -137,13 +149,27 @@ class VocabularyFeedbackPlan:
         return stages
 
     def packed_split_operations(self) -> frozenset[str]:
-        """Bind the public prefix choice to exact floor names for all decisions."""
-        return frozenset(
+        """Bind packed selector and optional attention floors to exact operations."""
+        selector = frozenset(
             name for stop in range(1, self.decisions + 1)
             for name, _, _ in self.vocabulary._comparison_geometry(f"vocabulary.{stop}")[
                 :self.vocabulary.split_selector_levels
             ]
         )
+        return selector.union(self._packed_attention_floors())
+
+    @property
+    def packed_split_two_exchange(self) -> bool:
+        return self.vocabulary.packed_split_two_exchange or bool(self._packed_attention_floors())
+
+    def _packed_attention_floors(self) -> dict[str, tuple[int, ...]]:
+        if not self.packed_attention_values:
+            return {}
+        return {
+            f"layer{index}.{stop}.attention.value_truncate": (1, layer.attention.query_heads, 1, layer.attention.width)
+            for index, layer in enumerate(self.layers)
+            for stop in range(2 if layer.attention.probability_method == "serial_indexed" else 1, self.decisions + 1)
+        }
 
     def comparison_schedule(self) -> list[tuple[VocabularyComparison, ...]]:
         """Supplemental radix FSS slots, grouped by resident decision."""
@@ -166,6 +192,8 @@ class NetworkVocabularyFeedback:
             digest, lookup_schedule = plan._graph_binding()
             if digest != peer.state.commitment.graph_fingerprint:
                 raise SharedMPCError("vocabulary feedback graph differs from peer commitment")
+            if plan.packed_attention_values:
+                check_packed_attention_floors(party, plan._packed_attention_floors())
             for stage in lookup_schedule:
                 for slot in stage:
                     if isinstance(slot, ScoreFloorFusion):

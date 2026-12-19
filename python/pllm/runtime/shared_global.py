@@ -44,7 +44,7 @@ class GlobalFloorSchedule:
     ) -> GlobalFloorSchedule:
         """Use the same wide stages and bound lookup schedule as the dealer."""
         from .shared_norm_probe import _probe_carry_schedule
-        from .shared_wide import _SHIFT
+        from .shared_wide import PACKED_SPLIT_WIDTHS, _SHIFT
 
         if (type(wide_arithmetic) is not bool or (lookups is not None and len(lookups.stages) != len(stages))
                 or type(packed_split_operations) is not frozenset
@@ -62,17 +62,16 @@ class GlobalFloorSchedule:
             short = tuple(slot for slot in slots if slot.bits != _SHIFT and slot.method == "fss")
             fixed = len(core) + lookup_count + len(short)
             for slot in slots:
-                if slot.bits == _SHIFT:
-                    if slot.operation_id in packed_split_operations:
-                        fixed += 2 if packed_split_two_exchange else 3
-                    else:
-                        fixed += 1 if wide_arithmetic else 3
+                if slot.bits in PACKED_SPLIT_WIDTHS and slot.operation_id in packed_split_operations:
+                    fixed += 2 if packed_split_two_exchange else 3
                     unmatched.discard(slot.operation_id)
+                elif slot.bits == _SHIFT:
+                    fixed += 1 if wide_arithmetic else 3
                 elif slot.method == "hybrid_tree":
                     fixed += 2 + sum(1 for _ in _probe_carry_schedule(slot))
             geometry.append(GlobalFloorStage(short, fixed))
         if unmatched:
-            raise SharedMPCError("packed split operations must name scheduled 16-bit floors")
+            raise SharedMPCError("packed split operations must name scheduled 14- or 16-bit floors")
         return cls(
             tuple(geometry),
             lookups.key_bytes if lookups is not None else 0,

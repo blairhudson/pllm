@@ -72,8 +72,9 @@ _ARITHMETIC_DCF_METHODS = (_COMPACT, _COMPACT_PACKED_CONTROLS)
 _DIRECT_METHODS = (_DIRECT, *_ARITHMETIC_DCF_METHODS)
 _PACKED = "packed-point-dpf-v1"
 _SHIFT = WIDE_ARITHMETIC_BITS
+PACKED_SPLIT_COMPACT_BITS = 14
+PACKED_SPLIT_WIDTHS = (PACKED_SPLIT_COMPACT_BITS, _SHIFT)
 _LIMB = 8
-_BYTE_MASK = (1 << _LIMB) - 1
 _PREDICATE_NAMES = ("low", "high", "previous")
 _PREDICATES = len(_PREDICATE_NAMES)
 _KEY_BYTES = 17 + 17 * _LIMB
@@ -90,13 +91,17 @@ def _compose_operation(name: str) -> str:
     return f"{name}.wide.compose"
 
 
-def packed_split_key_bytes(elements: int) -> int:
-    return elements * _PREDICATES * packed_point_key_bytes(_LIMB)
+def packed_split_key_bytes(elements: int, *, bits: int = _SHIFT) -> int:
+    if type(bits) is not int or bits not in PACKED_SPLIT_WIDTHS:
+        raise SharedMPCError("packed split requires a 14- or 16-bit floor")
+    return elements * _PREDICATES * packed_point_key_bytes(bits // 2)
 
 
-def packed_split_body_bytes(elements: int, *, two_exchange: bool = False) -> int:
+def packed_split_body_bytes(elements: int, *, bits: int = _SHIFT, two_exchange: bool = False) -> int:
     """Logical material bytes per party, including packed keys and any triples."""
-    return packed_split_key_bytes(elements) + elements * (_WIDE_MASK_ARRAY_BYTES + (8 if two_exchange else 24))
+    return packed_split_key_bytes(elements, bits=bits) + elements * (
+        _WIDE_MASK_ARRAY_BYTES + (8 if two_exchange else 24)
+    )
 
 
 def _split_payload_bytes(session_id, name, party, shape, *, two_exchange=False):
@@ -143,14 +148,16 @@ class _WideMask:
     def masked_comparisons(self, opened: np.ndarray) -> tuple[int, ...]:
         results = []
         keys = iter(self.keys)
+        limb = self.bits // 2
+        limb_mask = (1 << limb) - 1
         for word, masks in zip(opened.flat, self.xor_shares.reshape(-1, _PREDICATES), strict=True):
-            opened_low = int(word) & _BYTE_MASK
-            opened_high = (int(word) >> _LIMB) & _BYTE_MASK
+            opened_low = int(word) & limb_mask
+            opened_high = (int(word) >> limb) & limb_mask
             low_lt = next(keys).less_than_share(opened_low)
             high_lt = next(keys).less_than_share(opened_high)
-            previous_lt = next(keys).less_than_share((opened_high - 1) & _BYTE_MASK)
+            previous_lt = next(keys).less_than_share((opened_high - 1) & limb_mask)
             # At high == 0 the predecessor is -1, whose comparison is
-            # public true. The dummy comparison at 255 is identically zero.
+            # public true. The dummy query at the maximal digit is false.
             high_eq = high_lt ^ previous_lt ^ int(opened_high == 0 and self.party == 0)
             results.extend(int(bit) ^ int(mask) for bit, mask in zip(
                 (low_lt, high_lt, high_eq), masks, strict=True,
@@ -184,6 +191,8 @@ class WidePreprocessingInventory(ArithmeticFssInventory):
             slot is None
             or (mask.session_id, mask.party) != (self.session_id, self.party)
             or (mask.value.shape, mask.bits) != (slot.shape, slot.bits)
+            or slot.bits not in (PACKED_SPLIT_WIDTHS if packed else (_SHIFT,))
+            or slot.low_bits != slot.bits // 2
             or len(mask.keys) != _PREDICATES * prod(slot.shape)
             or (mask.product_share is not None) != two_exchange
             or (mask.product_share is not None
@@ -191,7 +200,7 @@ class WidePreprocessingInventory(ArithmeticFssInventory):
             or any(
                 isinstance(key, _PackedPointShare) != packed
                 or (key.session_id, key.party, key.bits, key.gate_id) != (
-                    self.session_id, self.party, _LIMB,
+                     self.session_id, self.party, slot.low_bits,
                     f"{slot.operation_id}.{index // _PREDICATES}.{_PREDICATE_NAMES[index % _PREDICATES]}",
                 )
                 for index, key in enumerate(mask.keys)
@@ -309,8 +318,10 @@ def _issue_wide(
     choice_bits = (_random_ring(choices_shape) & np.uint64(1)).astype(np.uint8)
     xor0 = (_random_ring(choices_shape) & np.uint64(1)).astype(np.uint8)
     operation = slot.operation_id
+    limb = slot.bits // 2
+    limb_mask = (1 << limb) - 1
     shares = tuple(dealer.split(value, f"{operation}.{name}") for name, value in (
-        ("mask", mask), ("shifted", mask >> np.uint64(_SHIFT)), ("sign", mask >> np.uint64(63)),
+        ("mask", mask), ("shifted", mask >> np.uint64(slot.bits)), ("sign", mask >> np.uint64(63)),
         ("choices", choice_bits.astype(np.uint64)),
     ))
     # Share only the product of independent low and equality daBit masks.
@@ -322,10 +333,10 @@ def _issue_wide(
     role_keys: tuple[list[PointKeyShare | _PackedPointShare], ...] = ([], [])
     try:
         for index, word in enumerate(mask.flat):
-            low, high = int(word) & _BYTE_MASK, (int(word) >> _LIMB) & _BYTE_MASK
+            low, high = int(word) & limb_mask, (int(word) >> limb) & limb_mask
             for predicate, point in zip(_PREDICATE_NAMES, (low, high, high), strict=True):
                 gate = f"{operation}.{index}.{predicate}"
-                pair = _packed_point_keys(keys, gate, point, _LIMB) if packed else keys.issue(gate, point, bits=_LIMB)
+                pair = _packed_point_keys(keys, gate, point, limb) if packed else keys.issue(gate, point, bits=limb)
                 for own_keys, key in zip(role_keys, pair, strict=True):
                     own_keys.append(key)
     except BaseException:
@@ -337,7 +348,7 @@ def _issue_wide(
     return tuple(
         _WideMask(dealer.session_id, operation, party, budget, value[party].values, shifted[party].values,
                   sign[party].values, xor, ring[party].values, tuple(role_keys[party]),
-                  product_share=product.values if product is not None else None)
+                   product_share=product.values if product is not None else None, bits=slot.bits)
         for party, (xor, product) in enumerate(zip((xor0, xor0 ^ choice_bits), product_shares, strict=True))
     )
 
@@ -398,7 +409,7 @@ def prepare_wide_steps(
     With adaptive allocation, pack_short_controls recodes only short DCF
     bodies and lets the allocator buy upgrades with the saved bytes.
     With wide arithmetic, pack_wide_controls recodes the 16-bit DCF bodies.
-    Named packed_split_operations use three packed byte predicates and one
+    Named 14- or 16-bit packed_split_operations use three packed limb predicates and one
     carry triple. packed_split_two_exchange replaces each such triple with
     one ring share of a daBit-mask product, saving one exchange.
     For dealer delivery retain packed bodies until packetization or cancellation.
@@ -450,27 +461,34 @@ def prepare_wide_steps(
         )
     if any(slot.method not in ("fss", "hybrid_tree") or type(slot.shape) is not tuple for slot in stock_slots):
         raise SharedMPCError("split-byte session requires stock FSS or carry-tree slots")
-    wide_slots = tuple(slot for slot in stock_slots if slot.bits == _SHIFT)
+    wide_slots = tuple(
+        slot for slot in stock_slots if slot.bits == _SHIFT
+        or (slot.bits == PACKED_SPLIT_COMPACT_BITS and slot.operation_id in packed_split_operations)
+    )
     if (not wide_slots and (wide_arithmetic or not packed_comparisons)) or any(
         slot.low_bits != _LIMB for slot in wide_slots
     ):
-        raise SharedMPCError("split-byte session requires a 16-bit slot with 8-bit limbs")
+        raise SharedMPCError("split-byte session requires a 16-bit slot or named 14-bit split with stock 8-bit limbs")
     if not packed_split_operations.issubset(slot.operation_id for slot in wide_slots):
-        raise SharedMPCError("packed split operations must name scheduled 16-bit floors")
+        raise SharedMPCError("packed split operations must name scheduled 14- or 16-bit floors")
     split_slots = tuple(slot for slot in wide_slots
                         if not wide_arithmetic or slot.operation_id in packed_split_operations)
     arithmetic_slots = tuple(slot for slot in wide_slots
                              if wide_arithmetic and slot.operation_id not in packed_split_operations)
-    narrow_slots = tuple(slot for slot in stock_slots if slot.bits != _SHIFT)
+    wide_names = {slot.operation_id for slot in wide_slots}
+    narrow_slots = tuple(slot for slot in stock_slots if slot.operation_id not in wide_names)
     core_elements = sum(_bounded_elements(_shape(shape), 1_048_576) for shape in core.values())
     split_elements = sum(prod(slot.shape) for slot in split_slots)
-    split_keys = _PREDICATES * split_elements
-    point_bytes = packed_point_key_bytes(_LIMB) if packed_split_operations else _KEY_BYTES
-    split_key_bytes = split_keys * point_bytes
-    split_body_bytes = (
-        packed_split_body_bytes(split_elements, two_exchange=packed_split_two_exchange)
-        if packed_split_operations else split_elements * _WIDE_BYTES
-    )
+    if packed_split_operations:
+        split_key_sizes = tuple(packed_split_key_bytes(prod(slot.shape), bits=slot.bits) for slot in split_slots)
+        split_body_bytes = sum(
+            packed_split_body_bytes(prod(slot.shape), bits=slot.bits, two_exchange=packed_split_two_exchange)
+            for slot in split_slots
+        )
+    else:
+        split_key_sizes = tuple(prod(slot.shape) * _PREDICATES * _KEY_BYTES for slot in split_slots)
+        split_body_bytes = split_elements * _WIDE_BYTES
+    split_key_bytes = sum(split_key_sizes)
     packed_method = PACKED_SPLIT_TWO_EXCHANGE_METHOD if packed_split_two_exchange else PACKED_SPLIT_METHOD
     arithmetic_elements = sum(prod(slot.shape) for slot in arithmetic_slots)
     arithmetic_bytes = sum(
@@ -575,7 +593,7 @@ def prepare_wide_steps(
     if (
         key_bytes > max_key_bytes_per_party or body_bytes > max_material_body_bytes_per_party
         or table_bytes > _MAX_TABLE_BYTES
-        or any(prod(slot.shape) * _PREDICATES * point_bytes > _STAGE_KEY_LIMIT for slot in split_slots)
+        or any(size > _STAGE_KEY_LIMIT for size in split_key_sizes)
     ):
         raise SharedMPCError("split-byte session exceeds aggregate or stage material budget")
     # Derive the combined digest from the already validated stock shape/operation
@@ -601,7 +619,8 @@ def prepare_wide_steps(
                          method=_COMPACT_PACKED_CONTROLS if slot.operation_id in packed_controls else _COMPACT,
                          low_bits=0,
                      ) if slot.operation_id in wide_dcf else
-                     replace(slot, method=packed_method) if slot.operation_id in packed_split_operations else
+                      replace(slot, method=packed_method, low_bits=slot.bits // 2)
+                      if slot.operation_id in packed_split_operations else
                     replace(slot, method=WIDE_TRUNCATION_METHOD) if slot.bits == _SHIFT else
                     replace(slot, method=_PACKED) if slot.operation_id in packed else
                     replace(slot, method=_COMPACT_PACKED_CONTROLS) if slot.operation_id in packed_controls else
@@ -649,7 +668,7 @@ def prepare_wide_steps(
         raise
     prefix_bytes = sum(
         prod(slot.shape) * (((1 << (slot.low_bits or slot.bits)) + 7) // 8) for slot in narrow_slots
-    ) + split_keys * (1 << _LIMB) // 8
+    ) + sum(prod(slot.shape) * _PREDICATES * ((1 << (slot.bits // 2)) // 8) for slot in split_slots)
     return WideSessionPreparation(
         narrow_dealer, admitted, inventories, entries, len(openings), core_elements,
         sum(s.material.carry_triples for s in steps), sum(s.material.fss_keys for s in steps), prefix_bytes, steps,
@@ -687,7 +706,7 @@ def _issue_step(
     dealer, inventories, admission, slots, core, direct, budget, keys, compact, packed, for_delivery, packed_controls,
     packed_split_operations, packed_split_two_exchange, deferred_keys=None,
 ) -> WideStepPreparation:
-    replacement = direct | packed
+    replacement = direct | packed | packed_split_operations
     narrow = tuple(s for s in slots if s.bits != _SHIFT and s.operation_id not in replacement)
     carries = dict(item for s in narrow for item in _probe_carry_schedule(s))
     began = perf_counter()
@@ -737,8 +756,8 @@ def _issue_step(
                     for key in mask.comparison_keys:
                         key.cancel()
                 raise
-        elif slot.bits == _SHIFT:
-            expanded += prod(slot.shape) * _PREDICATES * (1 << _LIMB) // 8
+        elif slot.bits == _SHIFT or slot.operation_id in packed_split_operations:
+            expanded += prod(slot.shape) * _PREDICATES * ((1 << (slot.bits // 2)) // 8)
             use_packed = slot.operation_id in packed_split_operations
             two_exchange = use_packed and packed_split_two_exchange
             mask_pair = _issue_wide(dealer, slot, budget, keys, packed=use_packed, two_exchange=two_exchange)
@@ -798,7 +817,7 @@ class WideComputeParty(ArithmeticFssComputeParty):
             runtime = self.runtime
             slot = source._wide_slots[operation_id]
             runtime._check(value)
-            if type(bits) is not int or bits != _SHIFT or value.shape != slot.shape:
+            if type(bits) is not int or bits != slot.bits or value.shape != slot.shape:
                 raise SharedMPCError("split-byte floor differs from admitted shape or shift")
             if type(signed_bound) is not int or not 0 < signed_bound < 1 << 62:
                 raise SharedMPCError("exact truncation requires a strict signed gap")

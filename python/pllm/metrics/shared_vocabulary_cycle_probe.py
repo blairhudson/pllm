@@ -66,7 +66,7 @@ def _selector_floor_cost(slot):
     """Charge the admitted encoding, including adaptive short rank floors."""
     lanes = prod(slot.shape)
     if slot.method in (PACKED_SPLIT_METHOD, PACKED_SPLIT_TWO_EXCHANGE_METHOD):
-        return packed_split_key_bytes(lanes), 2 if slot.method == PACKED_SPLIT_TWO_EXCHANGE_METHOD else 3
+        return packed_split_key_bytes(lanes, bits=slot.bits), 2 if slot.method == PACKED_SPLIT_TWO_EXCHANGE_METHOD else 3
     if slot.method == _COMPACT_PACKED_CONTROLS:
         return packed_floor_key_bytes(slot.bits, lanes), 1
     if slot.method == _DIRECT:
@@ -78,6 +78,7 @@ def _selector_floor_cost(slot):
 
 def _issue_wide_steps(
     digest, schedule, *, packed_split_operations=frozenset(), packed_split_two_exchange=False, on_delivery_step=None,
+    step_exchange_target=None,
 ):
     stages, lookups = schedule
     limits = lookups.residual if lookups else (ADAPTIVE_FLOOR_LIMIT, ADAPTIVE_KEY_LIMIT, ADAPTIVE_BODY_LIMIT)
@@ -86,7 +87,8 @@ def _issue_wide_steps(
         wide_steps, lookups=lookups, wide_arithmetic=True, packed_split_operations=packed_split_operations,
         packed_split_two_exchange=packed_split_two_exchange,
     )
-    with adaptive_comparison_policy(AdaptiveComparisonPolicy(), global_schedule=allocation):
+    policy = AdaptiveComparisonPolicy(step_exchange_target=step_exchange_target)
+    with adaptive_comparison_policy(policy, global_schedule=allocation):
         issued = prepare_wide_steps(
             uuid4().hex, lookups.graph_digest if lookups else digest, wide_steps,
             opened_element_budget=limits[0], max_key_bytes_per_party=limits[1],
@@ -142,7 +144,7 @@ def _issue_wide_packets(digest, schedule, **options):
     return issued.admission, packetize_wide_preparation(issued, lookups=schedule[1]), steps
 
 
-async def _prepare_row(link, plan, prompt, schedule, native_threads, *, stream_refill=False):
+async def _prepare_row(link, plan, prompt, schedule, native_threads, *, stream_refill=False, step_exchange_target=None):
     began = perf_counter()
     packets = ()
     inventories = []
@@ -152,7 +154,8 @@ async def _prepare_row(link, plan, prompt, schedule, native_threads, *, stream_r
         if wide:
             options = dict(
                 packed_split_operations=plan.packed_split_operations(),
-                packed_split_two_exchange=plan.vocabulary.packed_split_two_exchange,
+                packed_split_two_exchange=plan.packed_split_two_exchange,
+                step_exchange_target=step_exchange_target,
             )
             if stream_refill:
                 from .shared_wide_refill import stream_wide_refill
@@ -257,6 +260,7 @@ async def _execute_row(link, plan, expected, prepared):
 
 async def _measure_cycles(
     link, plan, prompt, expected, count, native_threads, compile_seconds, *, fused_decoder=False, stream_refill=False,
+    step_exchange_target=None,
 ):
     started = perf_counter()
     digest = hashlib.sha256(plan.graph().encode()).hexdigest()
@@ -270,6 +274,7 @@ async def _measure_cycles(
     async def fill():
         return await stock.refill(lambda: _prepare_row(
             link, plan, prompt, schedule, native_threads, stream_refill=stream_refill,
+            step_exchange_target=step_exchange_target,
         ))
 
     try:
@@ -331,11 +336,18 @@ async def _measure_cycles(
         steps = cycles[0]["execution"]["steps"]
         metrics.update(
             single_opening=True, fused_decoder=fused_decoder, split_selector_levels=plan.vocabulary.split_selector_levels,
-            packed_split_two_exchange=plan.vocabulary.packed_split_two_exchange,
+            packed_split_two_exchange=plan.packed_split_two_exchange,
+            split_comparison_bound=plan.vocabulary.split_comparison_bound,
+            packed_attention_values=plan.packed_attention_values,
+            probability_methods=[layer.attention.probability_method for layer in plan.layers],
+            score_encodings=[layer.attention.score_fusion_encoding for layer in plan.layers],
+            norm_lookups=[layer.norm_lookup for layer in plan.layers],
+            gate_fusions=[layer.gate_fusion for layer in plan.layers],
             parallel_winner_moves=plan.vocabulary.parallel_winner_moves,
             selector_arities=getattr(plan.vocabulary, "arities", None),
             interval_decoder=all(layer.attention.score_method == "fusion" for layer in plan.layers),
             stream_refill=stream_refill,
+            step_exchange_target=step_exchange_target,
             selector_exchanges_by_decision=[step["selector_exchanges"] for step in steps],
             decoder_exchanges_by_decision=[step["decoder_exchanges"] for step in steps],
             selector_key_bytes_per_party=initial["selector_key_bytes_per_party"],
@@ -428,6 +440,8 @@ async def run_shared_vocabulary_cycle_probe(
     split_selector_levels=0, packed_split_two_exchange=False, fold_gates=False, batch_folded_gates=False,
     transformed_only=False, stream_refill=False, parallel_winner_moves=False, selector_arities=None,
     interval_decoder=False, native_score=False,
+    compact_splits=False, packed_values=False, indexed_probability=False, boolean_layers=(), norm_tail_sites=None,
+    step_exchange_target=None, carry_mlp=False,
     transform: VocabularyPlanTransform | None = None,
 ) -> dict:
     """Measure exact replenished feedback.
@@ -447,18 +461,33 @@ async def run_shared_vocabulary_cycle_probe(
     if any(type(mode) is not bool
            for mode in (single_opening, fused_decoder, compact_head, compressed_moves, fold_gates,
                          batch_folded_gates, packed_split_two_exchange, transformed_only, stream_refill,
-                         parallel_winner_moves, interval_decoder, native_score)):
+                         parallel_winner_moves, interval_decoder, native_score, compact_splits, packed_values,
+                         indexed_probability, carry_mlp)):
         raise ValueError("vocabulary cycle modes must be boolean")
     if native_score and not native_threads:
         raise ValueError("native score execution requires native threads")
     if stream_refill and not single_opening:
         raise ValueError("streamed refill requires single opening")
+    if step_exchange_target is not None:
+        if not single_opening:
+            raise ValueError("step exchange target requires single opening")
+        integer(step_exchange_target, "step_exchange_target", minimum=1)
+    if carry_mlp and not batch_folded_gates:
+        raise ValueError("MLP carry floors require batched folded gates")
     if parallel_winner_moves and (not single_opening or compressed_moves):
         raise ValueError("parallel winner moves require single opening and uncompressed moves")
     if selector_arities is not None and (not single_opening or compressed_moves or parallel_winner_moves):
         raise ValueError("selector arities require single opening and ordinary record moves")
     if interval_decoder and not fused_decoder:
         raise ValueError("interval decoder requires a fused decoder")
+    if compact_splits and not split_selector_levels:
+        raise ValueError("compact splits require split selector levels")
+    if (packed_values or indexed_probability) and not interval_decoder:
+        raise ValueError("attention capacity options require interval decoding")
+    if boolean_layers and not indexed_probability:
+        raise ValueError("Boolean score selectors require indexed probability")
+    if norm_tail_sites is not None and not fused_decoder:
+        raise ValueError("joint norm tail requires a fused decoder")
     if batch_folded_gates and not fold_gates:
         raise ValueError("batching folded gates requires gate folding")
     if fold_gates and not fused_decoder:
@@ -519,6 +548,15 @@ async def run_shared_vocabulary_cycle_probe(
             plan, tuple(selector_arities), split_selector_levels=split_selector_levels,
             packed_split_two_exchange=packed_split_two_exchange,
         )
+    if compact_splits or packed_values or indexed_probability or norm_tail_sites is not None or carry_mlp:
+        from pllm.runtime.shared_vocabulary_capacity import capacity_vocabulary_plan
+
+        plan = capacity_vocabulary_plan(
+            plan, compact_splits=compact_splits, packed_values=packed_values,
+            indexed_probability=indexed_probability, boolean_layers=tuple(boolean_layers),
+            norm_tail_sites=None if norm_tail_sites is None else tuple(norm_tail_sites),
+            carry_mlp=carry_mlp,
+        )
     if transform is not None:
         plan = transform(plan)
         _validate_full_head_transform(baseline, plan)
@@ -539,11 +577,15 @@ async def run_shared_vocabulary_cycle_probe(
         score.activate() if score else nullcontext(),
     ):
         for name, variant, elapsed, fused in variants:
-            arm = await _measure_cycles(link, variant, prompt, expected, cycles, native_threads, elapsed,
-                                        fused_decoder=fused, stream_refill=stream_refill and name == "transformed")
+            arm = await _measure_cycles(
+                link, variant, prompt, expected, cycles, native_threads, elapsed,
+                fused_decoder=fused, stream_refill=stream_refill and name == "transformed",
+                step_exchange_target=step_exchange_target if name == "transformed" else None,
+            )
             arm.update(arm=name, compressed_moves=variant.vocabulary.compressed_moves)
             arm["folded_gate_layers"] = [
-                i for i, layer in enumerate(variant.layers) if layer.gate_fusion == "linearized_projection"
+                i for i, layer in enumerate(variant.layers)
+                if layer.gate_fusion in ("linearized_projection", "linearized_projection_carry")
             ]
             arm["batched_folded_gate_layers"] = [
                 i for i in arm["folded_gate_layers"] if variant.layers[i].batch_gate_up

@@ -21,9 +21,12 @@ from .shared_mpc import (
     _ring_array,
     _shape,
 )
-from .shared_score_fusion_interval import RING, evaluate_interval_batch, interval_key_bytes, issue_interval_batch
+from .shared_score_fusion_interval import (
+    MAX_INTERVAL_BITS, RING, evaluate_interval_batch, interval_key_bytes, issue_interval_batch,
+)
 
 _MAX_INTERVAL_EVALUATE_HMACS = 8_000_000
+_MAX_INTERVAL_TABLE_WORDS = 1 << 20
 
 
 def _digest(value: object) -> str:
@@ -36,11 +39,12 @@ class IndexedTableRow:
 
     origin: int
     values: tuple[int, ...]
+    _maximum_values: ClassVar[int] = 1024
 
     def __post_init__(self) -> None:
         if (
             type(self.origin) is not int or type(self.values) is not tuple
-            or not 1 <= len(self.values) <= 1024
+            or not 1 <= len(self.values) <= self._maximum_values
             or not -(1 << 63) <= self.origin <= (1 << 63) - len(self.values)
             or any(type(value) is not int or not -(1 << 63) <= value < 1 << 63 for value in self.values)
         ):
@@ -49,6 +53,18 @@ class IndexedTableRow:
     @property
     def domain(self) -> int:
         return 1 << (len(self.values) - 1).bit_length()
+
+
+@dataclass(frozen=True, slots=True)
+class IntervalOnlyTableRow(IndexedTableRow):
+    """A public row evaluated only by the bounded interval kernel."""
+
+    _maximum_values: ClassVar[int] = 1 << MAX_INTERVAL_BITS
+
+    def __post_init__(self) -> None:
+        IndexedTableRow.__post_init__(self)
+        if self.domain < 2:
+            raise SharedMPCError("interval-only row requires a nontrivial domain")
 
 
 @dataclass(frozen=True, slots=True)
@@ -74,6 +90,12 @@ class IndexedLookup:
             or any(type(scale) is not int or scale < 1 for scale in (self.input_scale, self.output_scale))
         ):
             raise SharedMPCError("indexed lookup geometry is invalid")
+        if not isinstance(self, IntervalIndexedLookup) and any(
+            isinstance(row, IntervalOnlyTableRow) for row in self.rows
+        ):
+            raise SharedMPCError("interval-only row requires an interval lookup")
+        if sum(len(row.values) for row in self.rows if isinstance(row, IntervalOnlyTableRow)) > _MAX_INTERVAL_TABLE_WORDS:
+            raise SharedMPCError("interval-only lookup exceeds the public table size limit")
         _bounded_elements(shape, 16_384)
         object.__setattr__(self, "shape", shape)
         object.__setattr__(self, "fingerprint", _digest([
@@ -122,14 +144,22 @@ class IntervalIndexedLookup(IndexedLookup):
             raise SharedMPCError("indexed interval vector columns are invalid")
         for ordinal, row in enumerate(self.rows):
             if any(not isinstance(extra, IndexedTableRow) or extra.origin != row.origin
-                   or len(extra.values) != len(row.values) for extra in self._row_columns(ordinal)[1:]):
+                   or len(extra.values) != len(row.values)
+                   or isinstance(extra, IntervalOnlyTableRow) != isinstance(row, IntervalOnlyTableRow)
+                   for extra in self._row_columns(ordinal)[1:]):
                 raise SharedMPCError("indexed interval vector columns have mismatched domains")
+        if self.additional_columns:
+            primary_words = sum(len(row.values) for row in self.rows if isinstance(row, IntervalOnlyTableRow))
+            if primary_words * self.output_shape[-1] > _MAX_INTERVAL_TABLE_WORDS:
+                raise SharedMPCError("interval-only lookup exceeds the public table size limit")
         changes = []
         changes_for = cache(_cyclic_changes)
         width = self.output_shape[-1]
         for ordinal, row in enumerate(self.rows):
             bits = row.domain.bit_length() - 1
-            if not bits or interval_key_bytes(bits) >= 8 * row.domain * width:
+            if not isinstance(row, IntervalOnlyTableRow) and (
+                not bits or interval_key_bytes(bits) >= 8 * row.domain * width
+            ):
                 changes.append(None)
                 continue
             changes.append(tuple(changes_for(column) for column in self._row_columns(ordinal)))

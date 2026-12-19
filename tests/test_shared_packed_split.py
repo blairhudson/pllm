@@ -180,7 +180,7 @@ def test_packed_split_admission_refuses_invalid_selection_and_tight_budgets(monk
     slots, _ = exact_probe_schedule([("floor", (1,), 16)], "hybrid_tree")
     for kwargs, message in [
         ({}, "invalid split-byte step schedule"),
-        ({"wide_arithmetic": True, "packed_split_operations": frozenset({"other"})}, "scheduled 16-bit floors"),
+        ({"wide_arithmetic": True, "packed_split_operations": frozenset({"other"})}, "scheduled 14- or 16-bit floors"),
     ]:
         with pytest.raises(SharedMPCError, match=message):
             prepare_wide_steps(uuid4().hex, _digest("graph"), [(slots, {})], packed_split_two_exchange=True, **kwargs)

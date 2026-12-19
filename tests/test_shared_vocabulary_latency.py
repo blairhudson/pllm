@@ -198,6 +198,42 @@ async def test_two_exchange_split_delivered_cycles_match_quote_and_oracle(
 
 
 @pytest.mark.asyncio
+async def test_capacity_target_prices_every_delivered_step():
+    plans = []
+
+    def capture(plan):
+        plans.append(plan)
+        return plan
+
+    report = await probe.run_shared_vocabulary_cycle_probe(
+        **_CYCLE_OPTIONS, candidates=256, decisions=3, selector_arities=(2, 2, 2, 4, 8),
+        split_selector_levels=5, compact_splits=True, interval_decoder=True, packed_values=True,
+        indexed_probability=True, boolean_layers=(0,), norm_tail_sites=("both", "none"),
+        stream_refill=True, step_exchange_target=60, transform=capture,
+    )
+    plan, = plans
+    arm, = report["arms"]
+    quote = quote_vocabulary_graph_scale(plan, step_exchange_target=60)
+    ledger = quote["allocated"]
+    assert report["parity_verified"]
+    assert arm["step_exchange_target"] == quote["step_exchange_target"] == 60
+    assert arm["rounds_by_decision"] == ledger["exchanges_by_step"] == [60, 60, 60]
+    assert arm["score_encodings"] == ["boolean_serial", "interval"]
+    assert 0 < arm["split_comparison_bound"] < 1 << 14
+    assert arm["packed_attention_values"]
+    assert ledger["total"]["key_bytes"] < quote_vocabulary_graph_scale(plan)["allocated"]["total"]["key_bytes"]
+    selector = sum(cost["key_bytes"] for name, cost in ledger["by_operation"].items()
+                   if name.startswith("vocabulary."))
+    for fill in [arm["initial"], *(cycle["replacement"] for cycle in arm["cycles"])]:
+        assert fill["selector_key_bytes_per_party"] == selector
+        assert fill["key_bytes_per_party"] == ledger["total"]["key_bytes"]
+        assert fill["floor_elements"] == ledger["total"]["floor_elements"]
+        assert fill["material_body_bytes_per_party"] == ledger["total"]["body_bytes"]
+    refused = quote_vocabulary_graph_scale(plan, step_exchange_target=50)
+    assert refused["binding"] == ["fixed_exchanges"] and "allocated" not in refused
+
+
+@pytest.mark.asyncio
 async def test_latency_cycle_requires_compatible_options():
     with pytest.raises(ValueError, match="require split selector levels"):
         await probe.run_shared_vocabulary_cycle_probe(**_CYCLE_OPTIONS, split_selector_levels=0)
