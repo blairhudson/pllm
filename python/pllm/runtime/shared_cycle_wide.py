@@ -39,7 +39,7 @@ from .shared_score_fusion import (
     ScoreFloorFusion, ScoreFusionDealer, ScoreFusionInventory, ScoreFusionSchedule, _MAX_HMAC_PER_ROLE, _SlotMaterial,
 )
 from .shared_wide import (
-    WIDE_TRUNCATION_METHOD,
+    PACKED_SPLIT_METHOD,
     WidePreprocessingInventory,
     WideSessionPreparation,
     _ARITHMETIC_DCF_METHODS,
@@ -48,6 +48,7 @@ from .shared_wide import (
     _LIMB,
     _PACKED,
     _PREDICATES,
+    _SPLIT_METHODS,
     _WideMask,
 )
 
@@ -189,7 +190,10 @@ class _WideCyclePacket(CompactPrepPacket):
                 raise SharedMPCError("wide preparation Boolean mask is invalid")
             return array
 
-        def key(gate, width):
+        def key(gate, width, packed_point=False):
+            if packed_point:
+                return _PackedPointShare(admission.session_id, gate, party, width,
+                                         cursor.take(packed_point_key_bytes(width)).tobytes())
             return _decode_key(cursor, admission.session_id, gate, party, width, packed=True)
 
         try:
@@ -212,12 +216,12 @@ class _WideCyclePacket(CompactPrepPacket):
                         *identity, slot.bits, self._budget, value, shifted, sign, table,
                     )
                     continue
-                elif slot.method == WIDE_TRUNCATION_METHOD:
+                elif slot.method in _SPLIT_METHODS:
                     value, shifted, sign = (words(shape) for _ in range(3))
                     shape_bits = (*shape, _PREDICATES)
                     boolean, ring = bits(shape_bits), words(shape_bits)
                     keys = tuple(
-                        key(f"{name}.{lane}.{predicate}", _LIMB)
+                        key(f"{name}.{lane}.{predicate}", _LIMB, slot.method == PACKED_SPLIT_METHOD)
                         for lane in range(prod(shape)) for predicate in ("low", "high", "previous")
                     )
                     mask = _WideMask(*identity, self._budget, value, shifted, sign, boolean, ring, keys)
@@ -230,30 +234,23 @@ class _WideCyclePacket(CompactPrepPacket):
                     value, shifted, sign, ring, high = (words(dims) for dims in _mask_shapes(slot))
                     boolean = bits(shape)
                     width = slot.low_bits or slot.bits
-                    if slot.method == _PACKED:
-                        size = packed_point_key_bytes(width)
-                        keys = tuple(
-                            _PackedPointShare(admission.session_id, f"{name}.{lane}", party, width,
-                                              cursor.take(size).tobytes())
-                            for lane in range(prod(shape))
-                        )
-                    else:
-                        keys = tuple(key(f"{name}.{lane}", width) for lane in range(prod(shape)))
+                    keys = tuple(key(f"{name}.{lane}", width, slot.method == _PACKED) for lane in range(prod(shape)))
                     mask = FssTruncationMaskShare(
                         *identity, slot.bits, self._budget, value, shifted, sign, keys, boolean, ring, width, high,
                     )
                     if slot.method == _PACKED:
                         try:
                             inventory._stage_packed(mask)
-                            # Expansion replaces these encoded bodies with prefixes.
-                            discarded += mask.key_bytes
                         except BaseException:
                             for k in keys:
                                 k.cancel()
                             raise
                     else:
                         inventory.add_fss_truncation(name, mask)
-                key_bytes += sum(k.key_bytes for k in keys)
+                size = sum(k.key_bytes for k in keys)
+                key_bytes += size
+                if slot.method in (_PACKED, PACKED_SPLIT_METHOD):
+                    discarded += size
                 prefixes += sum(k.expanded_bytes for k in keys)
             for name, shape in layout.triples:
                 a, b, c = (words(shape) for _ in range(3))
@@ -293,7 +290,7 @@ def _encode_holder(
             else:
                 payload.extend(_word_bytes(table))
             continue
-        if slot.method == WIDE_TRUNCATION_METHOD:
+        if slot.method in _SPLIT_METHODS:
             wide = inventory._wide_masks[name]
             for array in (wide.value, wide.shifted, wide.sign_bit_share):
                 payload.extend(_word_bytes(array))
@@ -307,7 +304,7 @@ def _encode_holder(
             payload.extend(fss.xor_mask_share.tobytes())
             keys = fss.comparison_keys
         for key in keys:
-            encoded = key._take_delivery_body() if slot.method == _PACKED else _encode_key(key, packed=True)
+            encoded = key._take_delivery_body() if isinstance(key, _PackedPointShare) else _encode_key(key, packed=True)
             payload.extend(encoded)
             roots += _POINT_SEED_BYTES
             corrections += len(encoded) - _POINT_SEED_BYTES

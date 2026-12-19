@@ -129,6 +129,15 @@ class VocabularyFeedbackPlan:
             lookups.extend(lookup_stages)
         return stages
 
+    def packed_split_operations(self) -> frozenset[str]:
+        """Bind the public prefix choice to exact floor names for all decisions."""
+        return frozenset(
+            name for stop in range(1, self.decisions + 1)
+            for name, _, _ in self.vocabulary._comparison_geometry(f"vocabulary.{stop}")[
+                :self.vocabulary.split_selector_levels
+            ]
+        )
+
     def comparison_schedule(self) -> list[tuple[VocabularyComparison, ...]]:
         """Supplemental radix FSS slots, grouped by resident decision."""
         return [self._selector(stop).comparison_slots(f"vocabulary.{stop}")

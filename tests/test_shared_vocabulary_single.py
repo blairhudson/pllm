@@ -207,6 +207,48 @@ async def test_refuses_invalid_inventory_or_limits_before_handshake(invalid):
             await party.close()
 
 
+def test_split_selector_prefix_is_bound_and_charged_before_issue():
+    plan = _plan(8, 2, split_selector_levels=2)
+    assert _graph_digest(plan) != _graph_digest(replace(plan, split_selector_levels=1))
+    for levels in (-1, True, 4):
+        with pytest.raises(SharedMPCError, match="split selector levels"):
+            replace(plan, split_selector_levels=levels)
+    floors, _ = plan.schedule(_OPERATION)
+    prefix = frozenset(name for name, _, _ in floors[:2])
+    with pytest.raises(SharedMPCError, match="scheduled 16-bit floors"):
+        _prepare(plan, packed_split_operations=prefix | {"unknown"})
+    # Six split comparisons at 147 B, one ordinary arithmetic comparison at 424 B.
+    keys = 6 * 147 + 424
+    with pytest.raises(SharedMPCError, match="material budget"):
+        _prepare(plan, packed_split_operations=prefix, max_key_bytes_per_party=keys - 1)
+    prepared = _prepare(plan, packed_split_operations=prefix, max_key_bytes_per_party=keys)
+    try:
+        assert prepared.admission.per_party_key_bytes == keys
+        assert prepared.dependent_duplex_rounds == 10
+    finally:
+        for inventory in prepared.inventories:
+            inventory.cancel()
+
+
+@pytest.mark.asyncio
+async def test_split_selector_rejects_shorter_prepared_prefix_before_first_opening():
+    plan = _plan(8, 2, split_selector_levels=2)
+    floors, _ = plan.schedule(_OPERATION)
+    prepared = _prepare(plan, packed_split_operations=frozenset({floors[0][0]}))
+    parties = _parties(prepared, elements=128)
+    try:
+        shares = prepared.dealer.split(np.zeros((1, plan.candidates), dtype=np.int64), "logits")
+        for party, share in zip(parties, shares, strict=True):
+            with pytest.raises(SharedMPCError, match="split comparison differs"):
+                await plan.select(party, share, _OPERATION)
+            assert party.peer.stats.sent_frames == 0
+            assert party.peer.state.status is SessionStatus.ABORTED
+            assert party.preprocessing.remaining == 0
+    finally:
+        for party in parties:
+            await party.close()
+
+
 def test_large_roster_still_refuses_aggregate_key_overflow(monkeypatch):
     from pllm.runtime import shared_wide
 
