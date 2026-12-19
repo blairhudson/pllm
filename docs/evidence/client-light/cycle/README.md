@@ -15,12 +15,94 @@ and encoding, complete dealer delivery to both holders, holder expansion, prompt
 sharing, peer execution and teardown. Fixture construction and generation of
 the independent oracle precede timing; each execution checks the oracle inline.
 
+## Certified first-layer outputs
+
+**64 binary decisions reached 3.762 replenished TPS, 48 peak exchanges per
+pair and 1,546,187 key bytes per party.** This is a generated width-four,
+two-layer fixture. The speedup depends on a property of its quantized
+weights and public bounds; it does not establish vocabulary-scale throughput.
+
+`--precompute-layer` checks each pair independently. It bounds the prompt
+projection, both possible feedback values and all prior token histories,
+including the original signed floors. For the pair ending at decision 10
+the two candidate outputs are fixed, but the shorter common row is still
+unresolved. Starting with the pair ending at 12, both visible lengths give
+the same singleton output for each possible input token. Only then can the
+parties use their resident token shares to select the first-layer output
+and second-layer QKV locally. They still stage and commit full first-layer
+KV. Uncertified pairs run the ordinary shared layer.
+
+| Decisions | Feedback | Allocation | Floor/lookup elements | Key B/party | Prompt | Feedback | Exchanges/response | Pre-stocked TPS | Replenished TPS |
+|---:|---|---|---:|---:|---:|---:|---:|---:|---:|
+| 48 | [Packed](layer48.json) | Strict 48 | 7,657 | 1,169,342 | 48 | 27–48 | 753 | 3.247 | 3.009 |
+| 48 | Packed | Soft 1.6 MB | 7,657 | 1,504,516 | 48 | 20–43 | 600 | 4.169 | **3.754** |
+| 48 | [Boolean](layer-boolean48.json) | Strict 48 | 7,657 | 899,940 | 48 | 31–48 | 838 | 3.295 | 3.106 |
+| 48 | Boolean | Soft 1.6 MB | 7,657 | 1,197,702 | 48 | 24–47 | 701 | 3.930 | 3.624 |
+| 64 | [Packed](layer64.json) | Strict 48, 2 MiB | 11,433 | 1,748,970 | 48 | 27–48 | 969 | 3.433 | 3.132 |
+| 64 | [Boolean](layer-boolean64.json) | Strict 48 | 11,433 | 1,243,952 | 48 | 31–48 | 1,096 | 3.301 | 3.078 |
+| 64 | Boolean | Soft 1.6 MB | 11,433 | 1,546,187 | 48 | 24–47 | 903 | 4.120 | **3.762** |
+
+Each arm ran two full cycles on the same shared 100/40 Mbps links with
+30 ms simulated RTT. All token and KV prefixes matched. The strict allocator
+minimizes keys subject to a per-pair exchange limit. The soft allocator
+spends available key bytes to save exchanges. At 48 decisions, Boolean
+feedback saved 306,814 B per party at the soft target but needed 101 more
+exchanges than packed feedback. At 64 decisions the strict
+packed arm exceeded 1,600,000 B by 148,970 B. Switching to Boolean feedback
+saved 505,018 B at the same strict peak. Reinvesting part of that saving in
+faster floors removed 193 exchanges per response and left 53,813 B to spare.
+
+Reproduce with the mixed command below, adding `--compact-qkv
+--precompute-layer`. Replace the methods with `--method global_floor_target
+--method global_wide_floor_pack` at 48 decisions. For 64 packed decisions use
+`--decisions 64 --method global_floor_target --method global_full_floor_target`.
+For Boolean feedback at either length use `--score-encoding boolean_feedback`
+with `--method global_floor_target --method global_wide_floor_pack`.
+
+## Compact QKV and strict exchange budgets
+
+**64 decisions fit the original admission caps.** Compact QKV reduced the
+floor/lookup count from 16,509 to 16,023 (limit 16,384). At that length
+[packed feedback](qkv64.json) still exceeded the 2 MiB key limit. Using
+[Boolean selectors](../score-compression/) on feedback instead reduced
+lookup keys to 1,217,185 B per party and allowed two complete cycles. The
+longest Boolean comparisons alone pushed the fixed stage cost to 50
+exchanges, so the strict 48-exchange arm refused before issuance.
+
+At 48 decisions, compact QKV reduced the minimum key allocation for 48
+exchanges from [1,865,704 B](../floor-pack/) to 1,832,598 B with packed
+feedback. The soft allocator fits 1,600,000 B at 54 exchanges. A soft target
+can be exceeded when even the least expensive allocation costs more; the
+hard admission limits always apply.
+
+| Decisions | Feedback | Allocation | Key B/party | Prompt | Peak feedback | Exchanges/response | Pre-stocked TPS | Replenished TPS |
+|---:|---|---|---:|---:|---:|---:|---:|---:|
+| 48 | [Packed](qkv48.json) | Strict 48, 2 MiB | 1,832,598 | 48 | 48 | 1,152 | 2.334 | **2.173** |
+| 48 | Packed | Soft 1.6 MB | 1,599,620 | 54 | 54 | 1,293 | 2.153 | **2.017** |
+| 48 | [Boolean](boolean48.json) | Strict 48, 2 MiB | 1,768,281 | 48 | 48 | 1,152 | 2.503 | **2.343** |
+| 48 | Boolean | Soft 1.6 MB | 1,599,176 | 51 | 51 | 1,219 | 2.210 | **2.071** |
+| 64 | [Boolean](boolean64.json) | Soft 1.6 MB | 1,743,133 | 67 | 66 | 2,039 | 1.872 | **1.778** |
+
+Each row used two fresh responses on the generated width-four, two-layer
+binary fixture with 30 ms simulated RTT, enforced 100/40 Mbps download/upload
+shared per party, dealer delivery and idle refill. All token and KV prefixes
+matched. Each execution closed both peers with empty stock and refilled under
+a fresh session ID.
+
+Reproduce with the mixed command below, adding `--compact-qkv` and replacing
+the methods with `--method global_floor_target --method global_full_floor_target
+--method global_wide_floor_pack`. Use `--score-encoding boolean_feedback`
+for the Boolean comparison. For the 64-decision packed refusal use `--decisions
+64 --native-threads 0` without either native executor flag. For the 64-decision
+measurement use the native executors, `--decisions 64 --score-encoding
+boolean_feedback` and omit `global_floor_target`.
+
 ## Second-layer attention at 48 decisions
 
 **Mixed scores reached 2.057 replenished TPS with 48 prompt exchanges and
 44–45 per feedback pair.** This used 2,094,455 key bytes per party. The
 fastest run below 1,600,000 B reached 1.896 TPS and needed 55 exchanges
-at peak. No measured arm met all three targets together.
+at peak. No arm in that earlier comparison met all three targets together.
 
 Each new arm ran two fresh responses on the same generated width-four,
 two-layer binary decoder. Peer and dealer TCP used 30 ms simulated RTT and
