@@ -11,13 +11,16 @@ import numpy as np
 
 from .shared_compact_fss import ArithmeticComparisons
 from .shared_floor_pack import WIDE_ARITHMETIC_BITS
+from .shared_indexed import IndexedLookup
 from .shared_mpc import SharedMPCError, SharedTensor, ring_opening_payload_bytes
 from .shared_output import TokenShare
 from .shared_party import SharedComputeParty
 from .shared_vocabulary_compare import FastVocabularyInventory, VocabularyComparison
 from .shared_vocabulary_moves import CompressedVocabularyMoves, VocabularyMoveLayout
+from .shared_vocabulary_winner_moves import WINNER_MOVE_LEVELS, VocabularyWinnerMove
 from .shared_wide import (
-    PACKED_SPLIT_METHOD, WideComputeParty, WidePreprocessingInventory, _ARITHMETIC_DCF_METHODS,
+    PACKED_SPLIT_METHOD, PACKED_SPLIT_TWO_EXCHANGE_METHOD, WideComputeParty, WidePreprocessingInventory,
+    _ARITHMETIC_DCF_METHODS,
     _LIMB, _split_payload_bytes,
 )
 
@@ -43,8 +46,11 @@ class PrivateVocabularyPlan:
     roster can retain its original IDs and token reconstruction bound.
     ``compressed_moves`` opts into affine record moves and may schedule one
     extra Beaver exchange to join lower and upper tournament bands.
-    ``split_selector_levels`` overrides the first N single-opening levels
-    with exact packed split-byte floors, costing two extra exchanges each.
+    ``split_selector_levels`` overrides the first N single-opening comparison
+    batches, including winner-move batches, with exact packed split-byte floors.
+    ``packed_split_two_exchange`` cuts that overhead to one exchange per split level.
+    ``parallel_winner_moves`` replaces the final five binary levels with two
+    batched winner moves. It requires the associated indexed lookup slots.
     """
 
     embeddings: np.ndarray
@@ -57,6 +63,8 @@ class PrivateVocabularyPlan:
     original_count: int | None = None
     compressed_moves: bool = False
     split_selector_levels: int = 0
+    packed_split_two_exchange: bool = False
+    parallel_winner_moves: bool = False
 
     def __post_init__(self) -> None:
         rows = self.embeddings
@@ -73,6 +81,17 @@ class PrivateVocabularyPlan:
         if (type(self.split_selector_levels) is not int or not 0 <= self.split_selector_levels < count.bit_length()
                 or (self.split_selector_levels and not self.single_opening)):
             raise SharedMPCError("split selector levels must name a prefix of the single-opening tournament")
+        if type(self.packed_split_two_exchange) is not bool or (
+            self.packed_split_two_exchange and not self.split_selector_levels
+        ):
+            raise SharedMPCError("two-exchange packed split requires split selector levels")
+        if type(self.parallel_winner_moves) is not bool or (
+            self.parallel_winner_moves and (
+                not self.single_opening or self.compressed_moves or self._binary_levels < 1
+                or self.split_selector_levels > self._binary_levels + 2
+            )
+        ):
+            raise SharedMPCError("parallel winner moves require a single-opening binary prefix and separate records")
         if type(self.logit_bound) is not int or not 0 < 2 * self.logit_bound < 1 << 62:
             raise SharedMPCError("private vocabulary logit differences must fit the exact signed floor gap")
         if self.single_opening and 2 * self.logit_bound >= 1 << WIDE_ARITHMETIC_BITS:
@@ -116,6 +135,10 @@ class PrivateVocabularyPlan:
             fields["compressed_moves"] = True
         if self.split_selector_levels:
             fields["split_selector_levels"] = self.split_selector_levels
+        if self.packed_split_two_exchange:
+            fields["packed_split_two_exchange"] = True
+        if self.parallel_winner_moves:
+            fields["parallel_winner_moves"] = True
         if self.original_ids is not None:
             fields["original_ids"] = self.original_ids
             fields["original_count"] = self.original_count
@@ -152,12 +175,32 @@ class PrivateVocabularyPlan:
         tag = digest.hexdigest()
         return tuple(VocabularyComparison(name, shape, bits, tag) for name, shape, bits in geometry)
 
+    @property
+    def _binary_levels(self) -> int:
+        return self.candidates.bit_length() - 1 - WINNER_MOVE_LEVELS * self.parallel_winner_moves
+
+    def _winner_moves(self, operation: str) -> tuple[VocabularyWinnerMove, ...]:
+        if not self.parallel_winner_moves:
+            return ()
+        compact = self._compact_records
+        width = (1 << self._binary_levels) if compact else self._record_width
+        return (
+            VocabularyWinnerMove(f"{operation}.winner4", 4, 8, width, compact),
+            VocabularyWinnerMove(f"{operation}.winner8", 8, 1, 4 * width if compact else width, compact),
+        )
+
+    def winner_move_lookup_slots(self, operation: str) -> tuple[IndexedLookup, ...]:
+        """Return the typed lookup slots to admit with this step."""
+        return tuple(stage.lookup for stage in self._winner_moves(operation))
+
     def _comparison_geometry(self, operation: str) -> list[tuple[str, tuple[int, int], int]]:
         if not isinstance(operation, str) or not operation or len(operation.encode()) > 96:
             raise SharedMPCError("private vocabulary operation prefix is invalid")
         bits = WIDE_ARITHMETIC_BITS if self.single_opening else (2 * self.logit_bound).bit_length()
-        return [(f"{operation}.{level}.compare", (self.candidates >> (level + 1), 1), bits)
-                for level in range(self.candidates.bit_length() - 1)]
+        geometry = [(f"{operation}.{level}.compare", (self.candidates >> (level + 1), 1), bits)
+                    for level in range(self._binary_levels)]
+        geometry.extend(stage.comparison for stage in self._winner_moves(operation))
+        return geometry
 
     def schedule(self, operation: str) -> tuple[list[tuple[str, tuple[int, ...], int]], dict[str, tuple[int, ...]]]:
         """Schedule per-level moves and any deferred compressed record join."""
@@ -166,12 +209,13 @@ class PrivateVocabularyPlan:
         if self.compressed_moves:
             return floors, self._move_layout.shapes(operation)
         products = {}
-        for level, (_, (pairs, _), _) in enumerate(geometry):
+        for level, (_, (pairs, _), _) in enumerate(geometry[:self._binary_levels]):
             # First round's index and embedding moves are public-affine.
             # Final round does not need to retain the selected logit.
             record_width = 1 << (level + 1) if self._compact_records else self._record_width
             columns = 1 if level == 0 else record_width + int(pairs > 1)
             products[f"{operation}.{level}.move"] = (pairs, columns)
+        products.update(stage.move for stage in self._winner_moves(operation))
         return floors, products
 
     @property
@@ -194,15 +238,18 @@ class PrivateVocabularyPlan:
         ):
             raise SharedMPCError("private vocabulary single opening lacks peer-bound admission")
         slots = {slot.operation_id: slot for slot in admission.slots}
+        split_method = PACKED_SPLIT_TWO_EXCHANGE_METHOD if self.packed_split_two_exchange else PACKED_SPLIT_METHOD
         for level, (name, shape, bits) in enumerate(self._comparison_geometry(operation)):
             slot = slots.get(name)
             if level < self.split_selector_levels:
-                if (slot is None or slot.method != PACKED_SPLIT_METHOD
+                if (slot is None or slot.method != split_method
                         or (slot.shape, slot.bits, slot.low_bits) != (shape, bits, _LIMB)):
                     raise SharedMPCError("private vocabulary split comparison differs from admission")
                 source._require_wide(name, shape, bits)
                 if (prod(shape) > party.max_opening_elements
-                        or _split_payload_bytes(source.session_id, name, source.party, shape) > peer.max_payload_bytes):
+                        or _split_payload_bytes(
+                            source.session_id, name, source.party, shape, two_exchange=self.packed_split_two_exchange,
+                        ) > peer.max_payload_bytes):
                     raise SharedMPCError("private vocabulary comparison exceeds peer opening limits")
                 continue
             mask = source._direct.get(name)
@@ -235,6 +282,18 @@ class PrivateVocabularyPlan:
                     f"{payload} payload bytes (limit {max_payload_bytes})"
                 )
 
+    def check_winner_move_material(self, party: SharedComputeParty, operation: str) -> None:
+        """Preflight every lookup and product before entering the opt-in selector."""
+        if not self.parallel_winner_moves:
+            return
+        for slot in self.winner_move_lookup_slots(operation):
+            party.check_indexed_lookup(slot)
+        _, products = self.schedule(operation)
+        for name, shape in products.items():
+            triple = party.preprocessing._triples.get(name)
+            if triple is None or (triple.triple_id, triple.shape) != (name, shape):
+                raise SharedMPCError("private vocabulary winner move material is incomplete")
+
     async def select(
         self, party: SharedComputeParty, logits: SharedTensor, operation: str,
     ) -> VocabularySelection:
@@ -265,6 +324,7 @@ class PrivateVocabularyPlan:
                 operation, session_id=runtime.session_id, max_opening_elements=party.max_opening_elements,
                 max_payload_bytes=peer.max_payload_bytes,
             )
+            self.check_winner_move_material(party, operation)
             await peer.handshake()
 
             def share(name: str, values: np.ndarray, scale: int = 1) -> SharedTensor:
@@ -286,7 +346,7 @@ class PrivateVocabularyPlan:
             else:
                 public = np.concatenate(public_fields, axis=1)
                 public_left, public_right = public[::2], public[1::2]
-            for level, (compare, _, bits) in enumerate(self._comparison_geometry(operation)):
+            for level, (compare, _, bits) in enumerate(self._comparison_geometry(operation)[:self._binary_levels]):
                 move = f"{operation}.{level}.move"
                 left, right = scores[::2], scores[1::2]
                 # Each left subtree precedes its right sibling. Strict comparison
@@ -341,8 +401,11 @@ class PrivateVocabularyPlan:
 
             if compressed is not None:
                 records = await compressed.finish(operation)
-            elif compact:
-                records = np.concatenate([records @ field for field in public_fields], axis=1)
+            else:
+                for stage in self._winner_moves(operation):
+                    scores, records = await stage.execute(party, scores, records, self.logit_bound)
+                if compact:
+                    records = np.concatenate([records @ field for field in public_fields], axis=1)
             token_value = int(records[0, 0])
             embedding_end = 1 + self.embeddings.shape[1]
             token = TokenShare(

@@ -40,6 +40,7 @@ class GlobalFloorSchedule:
         cls, stages: Sequence[tuple[Sequence[ExactSessionSlot], Mapping[str, tuple[int, ...]]]],
         *, lookups: CycleLookups | None = None, wide_arithmetic: bool = False,
         packed_split_operations: frozenset[str] = frozenset(),
+        packed_split_two_exchange: bool = False,
     ) -> GlobalFloorSchedule:
         """Use the same wide stages and bound lookup schedule as the dealer."""
         from .shared_norm_probe import _probe_carry_schedule
@@ -47,7 +48,9 @@ class GlobalFloorSchedule:
 
         if (type(wide_arithmetic) is not bool or (lookups is not None and len(lookups.stages) != len(stages))
                 or type(packed_split_operations) is not frozenset
-                or (packed_split_operations and not wide_arithmetic)):
+                or (packed_split_operations and not wide_arithmetic)
+                or type(packed_split_two_exchange) is not bool
+                or (packed_split_two_exchange and not packed_split_operations)):
             raise SharedMPCError("invalid global floor stage options")
         unmatched = set(packed_split_operations)
         lookup_counts = (
@@ -60,8 +63,10 @@ class GlobalFloorSchedule:
             fixed = len(core) + lookup_count + len(short)
             for slot in slots:
                 if slot.bits == _SHIFT:
-                    # Split-byte opens the word, comparison bits and composition.
-                    fixed += 1 if wide_arithmetic and slot.operation_id not in packed_split_operations else 3
+                    if slot.operation_id in packed_split_operations:
+                        fixed += 2 if packed_split_two_exchange else 3
+                    else:
+                        fixed += 1 if wide_arithmetic else 3
                     unmatched.discard(slot.operation_id)
                 elif slot.method == "hybrid_tree":
                     fixed += 2 + sum(1 for _ in _probe_carry_schedule(slot))

@@ -6,6 +6,7 @@ import hashlib
 import json
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from functools import cache
 from math import prod
 from threading import Lock
 from typing import ClassVar
@@ -124,13 +125,14 @@ class IntervalIndexedLookup(IndexedLookup):
                    or len(extra.values) != len(row.values) for extra in self._row_columns(ordinal)[1:]):
                 raise SharedMPCError("indexed interval vector columns have mismatched domains")
         changes = []
+        changes_for = cache(_cyclic_changes)
         width = self.output_shape[-1]
         for ordinal, row in enumerate(self.rows):
             bits = row.domain.bit_length() - 1
             if not bits or interval_key_bytes(bits) >= 8 * row.domain * width:
                 changes.append(None)
                 continue
-            changes.append(tuple(_cyclic_changes(column) for column in self._row_columns(ordinal)))
+            changes.append(tuple(changes_for(column) for column in self._row_columns(ordinal)))
         object.__setattr__(self, "_changes", tuple(changes))
         identity = [
             "pllm.cyclic-interval-table.v1", self.fingerprint,

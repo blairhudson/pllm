@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import cache
 from math import gcd, prod
 
 import numpy as np
@@ -95,7 +96,7 @@ class GateProjectionReuse:
             key, factor = _row_key(row)
             candidates.setdefault(key, []).append((lane, factor * int(multiplier)))
 
-        sources, rows, tables, raw_tables, up_tables = [], [], [], [], []
+        sources, rows, domains = [], [], []
         for row, multiplier in zip(gate.coefficients, gate.row_multipliers, strict=True):
             key, factor = _row_key(row)
             denominator = factor * int(multiplier) * up.scale
@@ -113,23 +114,32 @@ class GateProjectionReuse:
             low, high = (-bound) // up.scale, bound // up.scale
             if high - low + 1 > 1024:
                 raise _ProjectionReuseIneligible("gate projection reuse exceeds the indexed lookup domain limit")
-            gates = (word // divisor for word in range(low, high + 1))
             sources.append(lane)
             rows.append(key)
-            tables.append(IndexedTableRow(low, tuple(g * (g + 2 * scale) // (4 * scale) for g in gates)))
-            if vector and 2 * raw_bound + 1 <= 1024:
-                up_words = tuple(raw * up_factor // up.scale for raw in range(-raw_bound, raw_bound + 1))
-                raw_gates = (word // divisor for word in up_words)
-                raw_values = tuple(g * (g + 2 * scale) // (4 * scale) for g in raw_gates)
-                raw_tables.append(IndexedTableRow(-raw_bound, raw_values))
-                up_tables.append(IndexedTableRow(-raw_bound, up_words))
+            domains.append((raw_bound, up_factor, divisor))
 
-        raw_matrix = None
-        columns = ()
-        if len(raw_tables) == len(tables) and len(set(sources)) == len(sources):
-            raw_matrix = PublicQuantizedMatrix.unit(np.asarray(rows, dtype=np.int64))
-            tables, columns = raw_tables, (tuple(up_tables),)
-        lookup_shape, tables, columns = _lookup_layout(shape, tuple(tables), columns)
+        use_raw = (vector and len(set(sources)) == len(sources)
+                   and all(2 * bound + 1 <= 1024 for bound, _, _ in domains))
+        raw_matrix = PublicQuantizedMatrix.unit(np.asarray(rows, dtype=np.int64)) if use_raw else None
+
+        # Only public functions repeat. Each lane keeps its own projection and mask.
+        @cache
+        def table_rows(raw_bound: int, up_factor: int, divisor: int) -> tuple[IndexedTableRow, ...]:
+            if use_raw:
+                low = -raw_bound
+                words = tuple(raw * up_factor // up.scale for raw in range(low, raw_bound + 1))
+                extra = (IndexedTableRow(low, words),)
+            else:
+                bound = raw_bound * up_factor
+                low = (-bound) // up.scale
+                words = range(low, bound // up.scale + 1)
+                extra = ()
+            gates = (word // divisor for word in words)
+            values = tuple(g * (g + 2 * scale) // (4 * scale) for g in gates)
+            return (IndexedTableRow(low, values), *extra)
+
+        tables, *columns = zip(*(table_rows(*domain) for domain in domains), strict=True)
+        lookup_shape, tables, columns = _lookup_layout(shape, tables, tuple(columns))
         projection_digest = _digest([
             shape, hidden_bound, sources, [_matrix_identity(gate), _matrix_identity(up)],
         ])

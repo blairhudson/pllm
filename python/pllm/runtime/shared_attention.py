@@ -110,8 +110,11 @@ def _fuse_half_square(bits: int, reduced_rounds: bool) -> bool:
     return reduced_rounds and bits != 10
 
 
+_INDEXED_RECIPROCALS = ("indexed", "indexed_interval")
+
+
 def _validate_reciprocal_method(method: str, iterations: int) -> None:
-    if method not in ("newton", "lookup", "indexed"):
+    if method not in ("newton", "lookup", *_INDEXED_RECIPROCALS):
         raise ValueError("attention reciprocal method is unsupported")
     if method != "newton" and iterations != 4:
         raise ValueError("attention reciprocal lookup requires four Newton refinements")
@@ -364,11 +367,18 @@ class NetworkSharedAttention:
             bounds.require_zero_square(self.scale)
         fusion = None
         if self.score_method == "fusion":
-            if prefix_rows is None or self.party.score_fusion is None or self.fused_raw_bound is None:
-                raise SharedMPCError("score fusion requires admitted reused prefix rows")
+            if self.party.score_fusion is None:
+                raise SharedMPCError("score fusion requires admitted material")
+            if prefix_rows is None and (
+                self.score_fusion_encoding != "interval" or self.probability_method != "floor"
+            ):
+                raise SharedMPCError("serial score fusion requires interval scores and ordinary probability floors")
+            if prefix_rows is not None and self.fused_raw_bound is None:
+                raise SharedMPCError("reused score fusion requires a certified raw bound")
             fusion = ScoreFloorFusion(
                 f"{self.prefix}.score_fusion", (batch, heads, query_tokens, key_tokens),
-                self.scale, bounds.coefficient, self.fused_raw_bound, reuse_rows=True,
+                self.scale, bounds.coefficient, bounds.raw if prefix_rows is None else self.fused_raw_bound,
+                reuse_rows=prefix_rows is not None,
                 **_score_fusion_options(self.score_fusion_encoding, self.probability_method),
             )
             if self._public_feedback_scores is not None:
@@ -386,14 +396,16 @@ class NetworkSharedAttention:
                 batch=batch, heads=heads, query_tokens=query_tokens, key_tokens=key_tokens, width=width,
                 key_tile_size=self.key_tile_size, scale=self.scale, probability_scale=self.probability_scale,
                 value_bound=value_bound, prefix_rows=prefix_rows,
-                indexed_operation_id=f"{self.prefix}.inverse_indexed" if self.reciprocal_method == "indexed" else None,
+                indexed_operation_id=(
+                    f"{self.prefix}.inverse_indexed" if self.reciprocal_method in _INDEXED_RECIPROCALS else None
+                ),
             )
             if isinstance(lookup, IndexedLookup):
                 if self.probability_method == "indexed_vector":
                     lookup = IndexedProbability.from_reciprocal(
                         lookup, alphabet=fusion.score_alphabet, prefix=self.prefix, positions=prefix_rows,
                     )
-                elif self._compact_indexed:
+                elif self._compact_indexed or self.reciprocal_method == "indexed_interval":
                     lookup = IntervalIndexedLookup.from_dense(lookup)
                 self.party.check_indexed_lookup(lookup.lookup if isinstance(lookup, IndexedProbability) else lookup)
             else:
@@ -792,9 +804,11 @@ class SharedKVAttentionPlan:
                     width=self.width, key_tile_size=self.key_tile_size, scale=self.scale,
                     probability_scale=self.probability_scale, value_bound=kv_bound, prefix_rows=prefix_rows,
                     indexed_operation_id=(
-                        f"{base}.attention.inverse_indexed" if self.reciprocal_method == "indexed" else None
+                        f"{base}.attention.inverse_indexed" if self.reciprocal_method in _INDEXED_RECIPROCALS else None
                     ),
                 )
+                if self.reciprocal_method == "indexed_interval":
+                    lookup = IntervalIndexedLookup.from_dense(lookup)
         operations = []
         rows = qkv_rows if qkv_rows is not None else (PREFIX_ROWS if reuse_attention else (batch, query_tokens))
         compact = self._compact_projection(base, rows, qkv_constants, _qkv_input_repeats)
@@ -816,12 +830,14 @@ class SharedKVAttentionPlan:
         for index, tile in enumerate(tiles):
             append(f"qk.{index}", tile)
         if self.score_method == "fusion":
-            if not reuse_attention:
-                raise SharedMPCError("score fusion requires reused prefix rows")
+            encoding = self.score_encoding_for(key_tokens)
+            if not reuse_attention and (encoding != "interval" or self.probability_method != "floor"):
+                raise SharedMPCError("serial score fusion requires interval scores and ordinary probability floors")
+            raw_bound = self.fused_raw_bound(hidden_bound, kv_hidden_bound) if reuse_attention else bounds.raw
             slot = ScoreFloorFusion(
                 f"{base}.attention.score_fusion", score, self.scale, bounds.coefficient,
-                self.fused_raw_bound(hidden_bound, kv_hidden_bound), reuse_rows=True,
-                **_score_fusion_options(self.score_encoding_for(key_tokens), self.probability_method),
+                raw_bound, reuse_rows=reuse_attention,
+                **_score_fusion_options(encoding, self.probability_method),
             )
             operations.append(SharedAttentionOperation(slot.operation_id, score, fusion=slot))
         elif self.score_method in _SCORE_LOOKUPS:
@@ -1002,6 +1018,8 @@ class NetworkSharedKVAttention:
                 reduced_rounds=plan.reduced_rounds,
                 reciprocal_method=plan.reciprocal_method,
                 score_method=plan.score_method,
+                score_fusion_encoding=plan.score_encoding_for(stop),
+                probability_method=plan.probability_method,
             )
             output = await attention.run(
                 query, *self._cache.tensors(),

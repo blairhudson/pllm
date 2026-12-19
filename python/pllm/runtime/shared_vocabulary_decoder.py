@@ -2,6 +2,7 @@
 
 from dataclasses import replace
 
+from .shared_mpc import SharedMPCError
 from .shared_vocabulary_feedback import VocabularyFeedbackPlan
 
 
@@ -31,3 +32,29 @@ def fused_vocabulary_plan(plan: VocabularyFeedbackPlan) -> VocabularyFeedbackPla
     # Check every public schedule before the caller commits or issues material.
     fused.graph_fingerprint()
     return fused
+
+
+def interval_vocabulary_plan(plan: VocabularyFeedbackPlan) -> VocabularyFeedbackPlan:
+    """Fuse the two certified score floors and compact the exact reciprocal tables.
+
+    Compose after ``fused_vocabulary_plan`` and any embedding or gate transforms.
+    Both attention changes reuse existing party-local lookups and preserve the
+    original public head, token ordering, probability floors and KV updates.
+    """
+    if not isinstance(plan, VocabularyFeedbackPlan) or not plan.vocabulary.single_opening:
+        raise SharedMPCError("interval vocabulary decoding requires single-opening feedback")
+    if any(
+        layer.attention.score_method not in ("zero_square", "fusion")
+        or layer.attention.reciprocal_method not in ("indexed", "indexed_interval")
+        or layer.attention.score_fusion_encoding != "interval"
+        or layer.attention.probability_method != "floor"
+        for layer in plan.layers
+    ):
+        raise SharedMPCError("interval vocabulary decoding requires fused layers with exact indexed reciprocals")
+    layers = tuple(
+        replace(layer, attention=replace(layer.attention, score_method="fusion", reciprocal_method="indexed_interval"))
+        for layer in plan.layers
+    )
+    reduced = replace(plan, layers=layers)
+    reduced.graph_fingerprint()
+    return reduced

@@ -19,9 +19,12 @@ from .shared_cycle_wide import CycleLookups
 from .shared_global import GlobalFloorSchedule, _least_keys_for_target
 from .shared_mpc import ExactSessionSlot, ReferenceDealer, SharedMPCError, ring_opening_payload_bytes
 from .shared_norm_probe import _probe_carry_schedule, exact_probe_schedule
+from .shared_score_fusion import ScoreFloorFusion
 from .shared_sustained import SustainedFeedbackPlan
 from .shared_vocabulary_feedback import VocabularyFeedbackPlan
-from .shared_wide import _KEY_BYTES, _PREDICATES, _SHIFT, _WIDE_BYTES, _split_payload_bytes, packed_split_key_bytes
+from .shared_wide import (
+    _KEY_BYTES, _PREDICATES, _SHIFT, _WIDE_BYTES, _split_payload_bytes, packed_split_body_bytes, packed_split_key_bytes,
+)
 
 _LIMITS = dict(floor_elements=ADAPTIVE_FLOOR_LIMIT, key_bytes=ADAPTIVE_KEY_LIMIT, body_bytes=ADAPTIVE_BODY_LIMIT)
 _QUOTE_DIGEST = "0" * 64
@@ -125,7 +128,7 @@ def quote_binary_graph_scale(
 
 def _quote_wide_graph(
     schedule, lookup_stages, *, wide_arithmetic, global_allocation, packed_controls=False, extra_binding=(),
-    continuation_exchange_limit=None, packed_split_slots=frozenset(),
+    continuation_exchange_limit=None, packed_split_slots=frozenset(), packed_split_two_exchange=False,
 ):
     stages = []
     for floors, core in schedule:
@@ -141,8 +144,10 @@ def _quote_wide_graph(
             lanes = prod(slot.shape)
             if slot.operation_id in packed_split_slots:
                 keys = packed_split_key_bytes(lanes)
-                arrays = lanes * (_WIDE_BYTES - _PREDICATES * _KEY_BYTES)
-                cost = _Cost(lanes, keys, keys + arrays, 3, 3 * lanes)
+                body = packed_split_body_bytes(lanes, two_exchange=packed_split_two_exchange)
+                cost = _Cost(lanes, keys, body, 2, lanes) if packed_split_two_exchange else _Cost(
+                    lanes, keys, body, 3, 3 * lanes,
+                )
             elif slot.bits == _SHIFT and wide_arithmetic:
                 keys = arithmetic_body_bytes(slot.bits, lanes, packed_controls=packed_controls)
                 cost = _Cost(lanes, keys, keys + 24 * lanes, 1, lanes)
@@ -201,7 +206,7 @@ def _quote_wide_graph(
         return dict(result, status="refused", binding=["lookup_work"], reason=str(exc))
     geometry = GlobalFloorSchedule.from_wide_steps(
         [(slots, core) for slots, core, _ in stages], lookups=lookups, wide_arithmetic=wide_arithmetic,
-        packed_split_operations=packed_split_slots,
+        packed_split_operations=packed_split_slots, packed_split_two_exchange=packed_split_two_exchange,
     )
     if continuation_exchange_limit is not None:
         continuation = geometry.stages[1:]
@@ -249,6 +254,7 @@ def _single_opening_vocabulary_quote(plan, continuation_exchange_limit):
     # Stock narrow carry trees also open Beaver differences; short-floor
     # allocation can add a packed Boolean opening smaller than its ring frame.
     packed_split_slots = plan.packed_split_operations()
+    two_exchange = plan.vocabulary.packed_split_two_exchange
     payload = elements = floor_slots = product_slots = 0
     for (floors, core), lookups in zip(schedule, lookup_stages, strict=True):
         slots, _ = exact_probe_schedule(floors, "hybrid_tree")
@@ -257,10 +263,13 @@ def _single_opening_vocabulary_quote(plan, continuation_exchange_limit):
             if slot.bits != _SHIFT:
                 products.update(_probe_carry_schedule(slot))
             elif slot.operation_id in packed_split_slots:
-                payload = max(payload, _split_payload_bytes(_QUOTE_SESSION, slot.operation_id, 0, slot.shape))
+                payload = max(payload, _split_payload_bytes(
+                    _QUOTE_SESSION, slot.operation_id, 0, slot.shape, two_exchange=two_exchange,
+                ))
         openings = (
             *((name, shape, False) for name, shape, _ in floors),
-            *((slot.operation_id, slot.shape, False) for slot in lookups),
+            *((slot.operation_id, slot.active_shape if isinstance(slot, ScoreFloorFusion) else slot.shape, False)
+              for slot in lookups),
             *((name, shape, True) for name, shape in products.items()),
         )
         for name, shape, multiply in openings:
@@ -279,7 +288,7 @@ def _single_opening_vocabulary_quote(plan, continuation_exchange_limit):
     result = _quote_wide_graph(
         schedule, lookup_stages, wide_arithmetic=True, global_allocation=True, packed_controls=True,
         extra_binding=binding, continuation_exchange_limit=continuation_exchange_limit,
-        packed_split_slots=packed_split_slots,
+        packed_split_slots=packed_split_slots, packed_split_two_exchange=two_exchange,
     )
     return dict(
         result, maximum_ring_opening_payload_bytes=payload, maximum_ring_opening_elements=elements,
@@ -288,31 +297,41 @@ def _single_opening_vocabulary_quote(plan, continuation_exchange_limit):
 
 def quote_vocabulary_graph_scale(
     plan: VocabularyFeedbackPlan, *, continuation_exchange_limit: int | None = None,
-    split_selector_levels: int | None = None,
+    split_selector_levels: int | None = None, packed_split_two_exchange: bool | None = None,
 ) -> dict:
     """Price serial feedback before issue, using packed wide allocation for single opening.
 
     An optional continuation limit prices the minimum-key geometry meeting that
     limit separately from the actual default allocation. Prefill is unconstrained.
     The split-selector sensitivity estimates packed split-byte floors at the
-    first tournament levels; it does not change the supplied execution plan.
+    first tournament levels with optional two-exchange composition. Overrides
+    are estimates and do not change the supplied execution plan.
     """
     if continuation_exchange_limit is not None and (
         type(continuation_exchange_limit) is not int or continuation_exchange_limit <= 0
         or not plan.vocabulary.single_opening
     ):
         raise ValueError("a positive continuation exchange limit requires single-opening vocabulary")
+    override = split_selector_levels is not None or packed_split_two_exchange is not None
     if plan.vocabulary.single_opening:
-        if split_selector_levels is not None:
-            plan = replace(plan, vocabulary=replace(plan.vocabulary, split_selector_levels=split_selector_levels))
+        if override:
+            vocabulary = plan.vocabulary
+            levels = vocabulary.split_selector_levels if split_selector_levels is None else split_selector_levels
+            two_exchange = (vocabulary.packed_split_two_exchange if packed_split_two_exchange is None
+                            else packed_split_two_exchange)
+            plan = replace(plan, vocabulary=replace(
+                vocabulary, split_selector_levels=levels, packed_split_two_exchange=two_exchange,
+            ))
         result = _single_opening_vocabulary_quote(plan, continuation_exchange_limit)
         levels = plan.vocabulary.split_selector_levels
         if levels or split_selector_levels is not None:
             result.update(split_selector_levels=levels)
-        if split_selector_levels is not None:
+        if plan.vocabulary.packed_split_two_exchange or packed_split_two_exchange is not None:
+            result["packed_split_two_exchange"] = plan.vocabulary.packed_split_two_exchange
+        if override:
             result["estimate"] = True
         return result
-    if split_selector_levels is not None:
+    if override:
         raise ValueError("split selector levels require single-opening vocabulary")
     costs = []
     peer_payload = 0

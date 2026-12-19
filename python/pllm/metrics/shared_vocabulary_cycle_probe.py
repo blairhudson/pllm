@@ -7,6 +7,7 @@ from collections.abc import Callable
 from contextlib import nullcontext
 from dataclasses import asdict, replace
 from math import prod
+from statistics import median
 from time import perf_counter
 from uuid import uuid4
 
@@ -21,15 +22,20 @@ from pllm.runtime.shared_adaptive import (
 from pllm.runtime.shared_cycle import CyclePhase, SharedCycleStock
 from pllm.runtime.shared_cycle_wide import CycleLookups, packetize_wide_preparation
 from pllm.runtime.shared_dpf_native import native_point_preparation
-from pllm.runtime.shared_floor_pack import WIDE_ARITHMETIC_BITS, packed_floor_key_bytes
+from pllm.runtime.shared_compact_fss import packed_point_key_bytes
+from pllm.runtime.shared_floor_pack import packed_floor_key_bytes
 from pllm.runtime.shared_global import GlobalFloorSchedule
 from pllm.runtime.shared_mpc import ReferenceDealer, SharedMPCError
 from pllm.runtime.shared_native_arithmetic import NativeArithmeticExecutor
+from pllm.runtime.shared_native_score import NativeScoreExecutor
 from pllm.runtime.shared_norm_probe import exact_probe_schedule, party_truncation
 from pllm.runtime.shared_session import SessionStatus, SharedSessionCommitment
 from pllm.runtime.shared_vocabulary_delivery import issue_vocabulary_packets
 from pllm.runtime.shared_vocabulary_feedback import VocabularyFeedbackPlan
-from pllm.runtime.shared_wide import packed_split_key_bytes, prepare_wide_steps
+from pllm.runtime.shared_wide import (
+    PACKED_SPLIT_METHOD, PACKED_SPLIT_TWO_EXCHANGE_METHOD, _COMPACT_PACKED_CONTROLS, _DIRECT, _PACKED,
+    packed_split_key_bytes, prepare_wide_steps,
+)
 
 from .shared_cycle_probe import _deliver_packets
 from .shared_graph_scale_probe import vocabulary_graph_scale_fixture
@@ -56,12 +62,29 @@ def _wide_schedule(plan, digest):
     return stages, lookups
 
 
-def _issue_wide_packets(digest, schedule, *, packed_split_operations=frozenset()):
+def _selector_floor_cost(slot):
+    """Charge the admitted encoding, including adaptive short rank floors."""
+    lanes = prod(slot.shape)
+    if slot.method in (PACKED_SPLIT_METHOD, PACKED_SPLIT_TWO_EXCHANGE_METHOD):
+        return packed_split_key_bytes(lanes), 2 if slot.method == PACKED_SPLIT_TWO_EXCHANGE_METHOD else 3
+    if slot.method == _COMPACT_PACKED_CONTROLS:
+        return packed_floor_key_bytes(slot.bits, lanes), 1
+    if slot.method == _DIRECT:
+        return lanes * (8 << slot.bits), 1
+    if slot.method == _PACKED:
+        return lanes * packed_point_key_bytes(slot.bits), 2
+    raise SharedMPCError("unrecognized vocabulary floor encoding")
+
+
+def _issue_wide_steps(
+    digest, schedule, *, packed_split_operations=frozenset(), packed_split_two_exchange=False, on_delivery_step=None,
+):
     stages, lookups = schedule
     limits = lookups.residual if lookups else (ADAPTIVE_FLOOR_LIMIT, ADAPTIVE_KEY_LIMIT, ADAPTIVE_BODY_LIMIT)
     wide_steps = [(slots, core) for slots, core, _ in stages]
     allocation = GlobalFloorSchedule.from_wide_steps(
         wide_steps, lookups=lookups, wide_arithmetic=True, packed_split_operations=packed_split_operations,
+        packed_split_two_exchange=packed_split_two_exchange,
     )
     with adaptive_comparison_policy(AdaptiveComparisonPolicy(), global_schedule=allocation):
         issued = prepare_wide_steps(
@@ -69,25 +92,28 @@ def _issue_wide_packets(digest, schedule, *, packed_split_operations=frozenset()
             opened_element_budget=limits[0], max_key_bytes_per_party=limits[1],
             max_material_body_bytes_per_party=limits[2], wide_arithmetic=True, adaptive_comparisons=True,
             pack_short_controls=True, pack_wide_controls=True, for_delivery=True,
-            packed_split_operations=packed_split_operations,
+            packed_split_operations=packed_split_operations, packed_split_two_exchange=packed_split_two_exchange,
+            on_delivery_step=on_delivery_step,
         )
     try:
         steps = []
+        admitted = {slot.operation_id: slot for slot in issued.admission.slots}
         lookup_stages = lookups.stages if lookups else ((),) * len(stages)
         for index, ((floors, core), step, slots) in enumerate(
             zip(wide_steps, issued.steps, lookup_stages, strict=True), start=1,
         ):
             # Selector slots retain their committed prefix across move implementations.
             selector_prefix = f"vocabulary.{index}."
-            selector_floors = [slot for slot in floors if slot.operation_id.startswith(selector_prefix)]
-            if not selector_floors or any(slot.bits != WIDE_ARITHMETIC_BITS for slot in selector_floors):
-                raise SharedMPCError("single-opening selector differs from packed wide floor schedule")
-            selector_keys = sum(
-                packed_split_key_bytes(prod(slot.shape)) if slot.operation_id in packed_split_operations
-                else packed_floor_key_bytes(slot.bits, prod(slot.shape)) for slot in selector_floors
-            )
-            selector_rounds = sum(3 if slot.operation_id in packed_split_operations else 1
-                                  for slot in selector_floors) + sum(name.startswith(selector_prefix) for name in core)
+            costs = [_selector_floor_cost(admitted[slot.operation_id]) for slot in floors
+                     if slot.operation_id.startswith(selector_prefix)]
+            if not costs:
+                raise SharedMPCError("missing single-opening selector floors")
+            selector_keys = sum(keys for keys, _ in costs)
+            selector_rounds = sum(count for _, count in costs) + sum(name.startswith(selector_prefix) for name in core)
+            selector_lookups = [slot for slot in slots if slot.operation_id.startswith(selector_prefix)]
+            selector_lookup_keys = sum(slot.key_bytes for slot in selector_lookups)
+            selector_keys += selector_lookup_keys
+            selector_rounds += sum(slot.exchanges for slot in selector_lookups)
             ledger = asdict(step.material)
             ledger["masks"] += sum(slot.elements for slot in slots)
             ledger["key_bytes"] += sum(slot.key_bytes for slot in slots)
@@ -99,19 +125,24 @@ def _issue_wide_packets(digest, schedule, *, packed_split_operations=frozenset()
                 selector_key_bytes_per_party=selector_keys,
                 decoder_key_bytes_per_party=ledger["key_bytes"] - selector_keys,
                 selector_exchanges=selector_rounds, decoder_exchanges=rounds - selector_rounds,
-                decoder_lookup_key_bytes_per_party=sum(slot.key_bytes for slot in slots),
+                selector_lookup_key_bytes_per_party=selector_lookup_keys,
+                decoder_lookup_key_bytes_per_party=sum(slot.key_bytes for slot in slots) - selector_lookup_keys,
                 direct_table_bytes_per_party=step.direct_table_bytes,
                 packed_point_key_bytes_per_party=step.packed_point_key_bytes,
             ))
-        packets = packetize_wide_preparation(issued, lookups=lookups)
+        return issued, steps
     except BaseException:
         for inventory in issued.inventories:
             inventory.cancel()
         raise
-    return issued.admission, packets, steps
 
 
-async def _prepare_row(link, plan, prompt, schedule, native_threads):
+def _issue_wide_packets(digest, schedule, **options):
+    issued, steps = _issue_wide_steps(digest, schedule, **options)
+    return issued.admission, packetize_wide_preparation(issued, lookups=schedule[1]), steps
+
+
+async def _prepare_row(link, plan, prompt, schedule, native_threads, *, stream_refill=False):
     began = perf_counter()
     packets = ()
     inventories = []
@@ -119,9 +150,22 @@ async def _prepare_row(link, plan, prompt, schedule, native_threads):
     wide = plan.vocabulary.single_opening
     try:
         if wide:
-            admission, packets, steps = _issue_wide_packets(
-                digest, stages, packed_split_operations=plan.packed_split_operations(),
+            options = dict(
+                packed_split_operations=plan.packed_split_operations(),
+                packed_split_two_exchange=plan.vocabulary.packed_split_two_exchange,
             )
+            if stream_refill:
+                from .shared_wide_refill import stream_wide_refill
+
+                def issue(callback):
+                    return _issue_wide_steps(digest, stages, on_delivery_step=callback, **options)
+
+                (admission, inventories, steps, issue_seconds, delivery,
+                 footprints, expansion_times) = await stream_wide_refill(
+                    link, issue, lookups=stages[1], native_threads=native_threads,
+                )
+            else:
+                admission, packets, steps = _issue_wide_packets(digest, stages, **options)
         else:
             admission, packets, issued = issue_vocabulary_packets(digest, *stages)
             steps = [
@@ -132,9 +176,16 @@ async def _prepare_row(link, plan, prompt, schedule, native_threads):
                 )
                 for step in issued
             ]
-        issued_at = perf_counter()
-        delivery = await _deliver_packets(link, admission.session_id, packets)
-        expansion_began = perf_counter()
+        if not stream_refill:
+            issue_seconds = perf_counter() - began
+            delivery = await _deliver_packets(link, admission.session_id, packets)
+            footprints, expansion_times = [], []
+            with native_point_preparation(threads=native_threads) if native_threads else nullcontext():
+                for packet in packets:
+                    started = perf_counter()
+                    footprints.append(packet.prepare_offline())
+                    inventories.append(packet.take_inventory())
+                    expansion_times.append(perf_counter() - started)
         holders = []
         entries = sum(step["inventory_entries"] for step in steps)
         material = sum(step["material_per_party"]["body_bytes"] for step in steps)
@@ -142,21 +193,16 @@ async def _prepare_row(link, plan, prompt, schedule, native_threads):
         discarded = sum(step.get("packed_point_key_bytes_per_party", 0) for step in steps)
         # The holder counts retained dense comparison tables as arrays.
         dense_tables = sum(step.get("direct_table_bytes_per_party", 0) for step in steps)
-        with native_point_preparation(threads=native_threads) if native_threads else nullcontext():
-            for packet in packets:
-                started = perf_counter()
-                footprint = packet.prepare_offline()
-                inventory = packet.take_inventory()
-                inventories.append(inventory)
-                if (footprint.array_bytes + footprint.point_key_body_bytes + discarded != material
-                        or footprint.point_key_body_bytes + dense_tables + discarded != keys
-                        or inventory.remaining != entries):
-                    raise SharedMPCError("vocabulary READY inventory differs from dealer admission")
-                holders.append(dict(
-                    holder_expansion_seconds=perf_counter() - started,
-                    ready_bytes=footprint.body_bytes, prepared_point_prefix_bytes=footprint.comparison_table_bytes,
-                ))
-        expanded_at = perf_counter()
+        for party, inventory, footprint, seconds in zip(range(2), inventories, footprints, expansion_times, strict=True):
+            if (inventory.party != party or inventory.session_id != admission.session_id
+                    or footprint.array_bytes + footprint.point_key_body_bytes + discarded != material
+                    or footprint.point_key_body_bytes + dense_tables + discarded != keys
+                    or inventory.remaining != entries):
+                raise SharedMPCError("vocabulary READY inventory differs from dealer admission")
+            holders.append(dict(
+                holder_expansion_seconds=seconds,
+                ready_bytes=footprint.body_bytes, prepared_point_prefix_bytes=footprint.comparison_table_bytes,
+            ))
         commitment = SharedSessionCommitment(
             admission.session_id, "shared-vocabulary-cycle", digest, admission.graph_digest, digest,
             _FINGERPRINTS, sum(step["dependent_duplex_rounds"] for step in steps), admission.schedule_digest,
@@ -170,8 +216,8 @@ async def _prepare_row(link, plan, prompt, schedule, native_threads):
         )
         metrics = dict(
             session_id=admission.session_id, schedule_digest=admission.schedule_digest,
-            dealer_issue_and_encode_seconds=issued_at - began, dealer_delivery=delivery,
-            holder_expansion_seconds=expanded_at - expansion_began, holders=holders,
+            dealer_issue_and_encode_seconds=issue_seconds, dealer_delivery=delivery,
+            holder_expansion_seconds=sum(expansion_times), holders=holders,
             material_body_bytes_per_party=material, key_bytes_per_party=keys,
             # Wide admission excludes the separately budgeted indexed lookups.
             floor_elements=sum(step["material_per_party"]["masks"] for step in steps),
@@ -209,7 +255,9 @@ async def _execute_row(link, plan, expected, prepared):
         execution.cancel()
 
 
-async def _measure_cycles(link, plan, prompt, expected, count, native_threads, compile_seconds, *, fused_decoder=False):
+async def _measure_cycles(
+    link, plan, prompt, expected, count, native_threads, compile_seconds, *, fused_decoder=False, stream_refill=False,
+):
     started = perf_counter()
     digest = hashlib.sha256(plan.graph().encode()).hexdigest()
     wide = plan.vocabulary.single_opening
@@ -220,7 +268,9 @@ async def _measure_cycles(link, plan, prompt, expected, count, native_threads, c
     cycles = []
 
     async def fill():
-        return await stock.refill(lambda: _prepare_row(link, plan, prompt, schedule, native_threads))
+        return await stock.refill(lambda: _prepare_row(
+            link, plan, prompt, schedule, native_threads, stream_refill=stream_refill,
+        ))
 
     try:
         cold_began = perf_counter()
@@ -281,6 +331,11 @@ async def _measure_cycles(link, plan, prompt, expected, count, native_threads, c
         steps = cycles[0]["execution"]["steps"]
         metrics.update(
             single_opening=True, fused_decoder=fused_decoder, split_selector_levels=plan.vocabulary.split_selector_levels,
+            packed_split_two_exchange=plan.vocabulary.packed_split_two_exchange,
+            parallel_winner_moves=plan.vocabulary.parallel_winner_moves,
+            selector_arities=getattr(plan.vocabulary, "arities", None),
+            interval_decoder=all(layer.attention.score_method == "fusion" for layer in plan.layers),
+            stream_refill=stream_refill,
             selector_exchanges_by_decision=[step["selector_exchanges"] for step in steps],
             decoder_exchanges_by_decision=[step["decoder_exchanges"] for step in steps],
             selector_key_bytes_per_party=initial["selector_key_bytes_per_party"],
@@ -289,6 +344,49 @@ async def _measure_cycles(link, plan, prompt, expected, count, native_threads, c
             peak_continuation_exchanges=max(rounds[1:]),
         )
     return metrics
+
+
+async def run_shared_vocabulary_refill_probe(
+    plan: VocabularyFeedbackPlan, prompt, *, repeats=5, native_threads=4, native_score=False,
+) -> dict:
+    """Alternate dense and streamed fresh fills on one fixed, admitted graph."""
+    integer(repeats, "repeats", minimum=1, maximum=10)
+    integer(native_threads, "native_threads", minimum=0, maximum=8)
+    if type(native_score) is not bool or (native_score and not native_threads):
+        raise ValueError("native score execution requires native threads")
+    if not plan.vocabulary.single_opening:
+        raise ValueError("streamed refill requires single opening")
+    _validate_feedback_prompt(plan, prompt)
+    digest = hashlib.sha256(plan.graph().encode()).hexdigest()
+    schedule = digest, *_wide_schedule(plan, digest)
+    link = LinkConditions(latency_ms=15)
+    samples = {"dense": [], "streamed": []}
+    sessions = set()
+    with (
+        NativeArithmeticExecutor(threads=native_threads).activate() if native_threads else nullcontext(),
+        NativeScoreExecutor(threads=native_threads).activate() if native_score else nullcontext(),
+    ):
+        for index in range(repeats):
+            for mode in (samples if index % 2 == 0 else reversed(samples)):
+                stock = SharedCycleStock()
+                try:
+                    result = await stock.refill(lambda: _prepare_row(
+                        link, plan, prompt, schedule, native_threads, stream_refill=(mode == "streamed"),
+                    ))
+                    if result["session_id"] in sessions:
+                        raise SharedMPCError("vocabulary refill reused preprocessing")
+                    sessions.add(result["session_id"])
+                    samples[mode].append(result)
+                finally:
+                    stock.close()
+    totals = {mode: median(row["seconds"] for row in rows) for mode, rows in samples.items()}
+    return dict(
+        conditions=BENCHMARK_WAN.to_spec(), rtt_ms=30, graph_sha256=digest,
+        width=plan.head_weight.shape[1], decisions=plan.decisions, candidates=plan.head_weight.shape[0],
+        native_threads=native_threads, native_score=native_score,
+        split_selector_levels=plan.vocabulary.split_selector_levels, median_refill_seconds=totals,
+        refill_reduction=1 - totals["streamed"] / totals["dense"], arms=samples,
+    )
 
 
 def _validate_full_head_transform(baseline, plan):
@@ -327,7 +425,9 @@ def _check_cycle_parity(arms):
 async def run_shared_vocabulary_cycle_probe(
     *, cycles=2, decisions=3, rtt_ms=30, native_threads=0, candidates=256, width=4,
     single_opening=False, fused_decoder=False, compact_head=False, compressed_moves=False,
-    split_selector_levels=0, fold_gates=False, batch_folded_gates=False, transformed_only=False,
+    split_selector_levels=0, packed_split_two_exchange=False, fold_gates=False, batch_folded_gates=False,
+    transformed_only=False, stream_refill=False, parallel_winner_moves=False, selector_arities=None,
+    interval_decoder=False, native_score=False,
     transform: VocabularyPlanTransform | None = None,
 ) -> dict:
     """Measure exact replenished feedback.
@@ -346,8 +446,19 @@ async def run_shared_vocabulary_cycle_probe(
         raise ValueError("vocabulary cycle width must be 4 or 16")
     if any(type(mode) is not bool
            for mode in (single_opening, fused_decoder, compact_head, compressed_moves, fold_gates,
-                        batch_folded_gates, transformed_only)):
+                         batch_folded_gates, packed_split_two_exchange, transformed_only, stream_refill,
+                         parallel_winner_moves, interval_decoder, native_score)):
         raise ValueError("vocabulary cycle modes must be boolean")
+    if native_score and not native_threads:
+        raise ValueError("native score execution requires native threads")
+    if stream_refill and not single_opening:
+        raise ValueError("streamed refill requires single opening")
+    if parallel_winner_moves and (not single_opening or compressed_moves):
+        raise ValueError("parallel winner moves require single opening and uncompressed moves")
+    if selector_arities is not None and (not single_opening or compressed_moves or parallel_winner_moves):
+        raise ValueError("selector arities require single opening and ordinary record moves")
+    if interval_decoder and not fused_decoder:
+        raise ValueError("interval decoder requires a fused decoder")
     if batch_folded_gates and not fold_gates:
         raise ValueError("batching folded gates requires gate folding")
     if fold_gates and not fused_decoder:
@@ -364,6 +475,8 @@ async def run_shared_vocabulary_cycle_probe(
     integer(split_selector_levels, "split_selector_levels", minimum=0, maximum=candidates.bit_length() - 1)
     if split_selector_levels and not single_opening:
         raise ValueError("split selector levels require single opening")
+    if packed_split_two_exchange and not split_selector_levels:
+        raise ValueError("two-exchange comparisons require split selector levels")
     if width == 16:
         baseline, prompt = vocabulary_graph_scale_fixture(
             width=16, decisions=decisions, candidates=candidates, single_opening=True,
@@ -385,30 +498,49 @@ async def run_shared_vocabulary_cycle_probe(
         from pllm.runtime.shared_vocabulary_decoder import fused_vocabulary_plan
 
         plan = fused_vocabulary_plan(plan)
-    if compressed_moves or split_selector_levels:
+    if compressed_moves or split_selector_levels or parallel_winner_moves:
         plan = replace(plan, vocabulary=replace(
             plan.vocabulary, compressed_moves=compressed_moves, split_selector_levels=split_selector_levels,
+            packed_split_two_exchange=packed_split_two_exchange, parallel_winner_moves=parallel_winner_moves,
         ))
     plan = replace(plan, precompute_embeddings=True)
     if fold_gates:
         from pllm.runtime.shared_vocabulary_width import width_vocabulary_plan
 
         plan = width_vocabulary_plan(plan, batch_folded_gates=batch_folded_gates)
+    if interval_decoder:
+        from pllm.runtime.shared_vocabulary_decoder import interval_vocabulary_plan
+
+        plan = interval_vocabulary_plan(plan)
+    if selector_arities is not None:
+        from pllm.runtime.shared_vocabulary_arity import mixed_arity_vocabulary_plan
+
+        plan = mixed_arity_vocabulary_plan(
+            plan, tuple(selector_arities), split_selector_levels=split_selector_levels,
+            packed_split_two_exchange=packed_split_two_exchange,
+        )
     if transform is not None:
         plan = transform(plan)
         _validate_full_head_transform(baseline, plan)
     compile_seconds = perf_counter() - began
     link = LinkConditions(latency_ms=rtt_ms / 2)
     variants = [("transformed", plan, compile_seconds, fused_decoder)]
-    compare_original = not single_opening or width == 16 or transform is not None or compressed_moves
+    compare_original = (
+        not single_opening or width == 16 or transform is not None or compressed_moves
+        or parallel_winner_moves or selector_arities is not None or interval_decoder
+    )
     if compare_original and not transformed_only:
         variants.insert(0, ("baseline", baseline, 0.0, False))
     arithmetic = NativeArithmeticExecutor(threads=native_threads) if native_threads and single_opening else None
+    score = NativeScoreExecutor(threads=native_threads) if native_score else None
     arms = []
-    with arithmetic.activate() if arithmetic else nullcontext():
+    with (
+        arithmetic.activate() if arithmetic else nullcontext(),
+        score.activate() if score else nullcontext(),
+    ):
         for name, variant, elapsed, fused in variants:
             arm = await _measure_cycles(link, variant, prompt, expected, cycles, native_threads, elapsed,
-                                        fused_decoder=fused)
+                                        fused_decoder=fused, stream_refill=stream_refill and name == "transformed")
             arm.update(arm=name, compressed_moves=variant.vocabulary.compressed_moves)
             arm["folded_gate_layers"] = [
                 i for i, layer in enumerate(variant.layers) if layer.gate_fusion == "linearized_projection"
@@ -421,7 +553,7 @@ async def run_shared_vocabulary_cycle_probe(
     metrics = dict(
         schema="pllm.shared_vocabulary_cycle_probe.v1", candidates=candidates, decisions_per_response=decisions,
         width=width, cycles_per_arm=cycles, native_threads=native_threads, conditions=BENCHMARK_WAN.to_spec(),
-        rtt_ms=rtt_ms, parity_verified=True,
+        rtt_ms=rtt_ms, parity_verified=True, native_score=native_score,
         scope=(f"generated two-layer width-{'four' if width == 4 else '16'} decoder; "
                "trusted local dealer; role-bound records and authenticated "
                "peer sessions over paced TCP; client shares in process; integer oracle outside peer timers"),

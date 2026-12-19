@@ -13,32 +13,56 @@ def main() -> None:
     parser.add_argument("--decisions", type=int, default=3)
     parser.add_argument("--rtt-ms", type=int, default=30)
     parser.add_argument("--native-threads", type=int, default=0)
+    parser.add_argument("--native-score", action="store_true",
+                        help="use native interval issuance and evaluation; requires --native-threads > 0")
     parser.add_argument("--candidates", type=int, default=256)
     parser.add_argument("--width", type=int, choices=(4, 16), default=4,
                         help="width 16 requires --single-opening and a full head")
     parser.add_argument("--single-opening", action="store_true")
     parser.add_argument("--fused-decoder", action="store_true", help="requires --single-opening")
+    parser.add_argument("--interval-decoder", action="store_true",
+                        help="fuse score floors and use interval reciprocals; requires --fused-decoder")
     parser.add_argument("--fold-gates", action="store_true",
                         help="fold certified quadratic gates into their projection; requires --fused-decoder")
     parser.add_argument("--batch-folded-gates", action="store_true",
                         help="batch folded gates with equal-scale up projections; requires --fold-gates")
     parser.add_argument("--compact-head", action="store_true", help="requires --single-opening")
     parser.add_argument("--compressed-moves", action="store_true", help="requires --single-opening")
+    parser.add_argument("--parallel-winner-moves", action="store_true",
+                        help="use parallel tournament groups for final five levels; requires --single-opening")
+    parser.add_argument("--selector-arities", type=int, nargs="+", choices=(2, 4, 8, 16, 32),
+                        help="ordered tournament group sizes covering all candidates; requires --single-opening")
     parser.add_argument("--split-selector-levels", type=int, default=0,
                         help="use packed split-byte comparisons on first N levels; requires --single-opening")
+    parser.add_argument("--packed-split-two-exchange", action="store_true",
+                        help="use two exchanges per split comparison; requires --split-selector-levels > 0")
+    parser.add_argument("--stream-refill", action="store_true",
+                        help="pipeline offline delivery in the transformed arm; requires --single-opening")
     parser.add_argument("--transformed-only", action="store_true",
                         help="skip original WAN arm; still verify against its integer oracle")
     args = parser.parse_args()
+    if args.native_score and args.native_threads <= 0:
+        parser.error("--native-score requires --native-threads > 0")
     if args.width == 16 and not args.single_opening:
         parser.error("--width 16 requires --single-opening")
     if args.width == 16 and args.compact_head:
         parser.error("--width 16 requires a full head")
     if args.fold_gates and not args.fused_decoder:
         parser.error("--fold-gates requires --fused-decoder")
+    if args.interval_decoder and not args.fused_decoder:
+        parser.error("--interval-decoder requires --fused-decoder")
+    if args.selector_arities and (not args.single_opening or args.compressed_moves or args.parallel_winner_moves):
+        parser.error("--selector-arities requires --single-opening and ordinary record moves")
     if args.batch_folded_gates and not args.fold_gates:
         parser.error("--batch-folded-gates requires --fold-gates")
     if args.split_selector_levels and not args.single_opening:
         parser.error("--split-selector-levels requires --single-opening")
+    if args.packed_split_two_exchange and args.split_selector_levels <= 0:
+        parser.error("--packed-split-two-exchange requires --split-selector-levels > 0")
+    if args.stream_refill and not args.single_opening:
+        parser.error("--stream-refill requires --single-opening")
+    if args.parallel_winner_moves and (not args.single_opening or args.compressed_moves):
+        parser.error("--parallel-winner-moves requires --single-opening and excludes --compressed-moves")
     if (args.fused_decoder or args.compact_head or args.compressed_moves) and not args.single_opening:
         parser.error("--fused-decoder, --compact-head, and --compressed-moves require --single-opening")
     print(json.dumps(asyncio.run(run_shared_vocabulary_cycle_probe(**vars(args))), indent=2))

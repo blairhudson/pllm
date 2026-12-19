@@ -14,6 +14,7 @@ from .shared_layer import NetworkSharedLayer, SharedLayerPlan
 from .shared_mpc import SharedMPCError, SharedTensor
 from .shared_output import SharedOutputHeadParty, TokenShare
 from .shared_party import SharedComputeParty
+from .shared_score_fusion import ScoreFloorFusion, ScoreFusionSchedule
 from .shared_session import SessionStatus
 from .shared_vocabulary import PrivateVocabularyPlan
 from .shared_vocabulary_compare import FastVocabularyInventory, VocabularyComparison
@@ -89,27 +90,31 @@ class VocabularyFeedbackPlan:
         )
 
     def graph_fingerprint(self) -> str:
-        """Commit the decoder and any typed lookup slots used by its layers."""
+        """Commit the decoder, selector and all typed lookup slots."""
         digest, _ = self._graph_binding()
         return digest
 
-    def _graph_binding(self) -> tuple[str, IndexedLookupSchedule | None]:
+    def _graph_binding(self) -> tuple[str, list[tuple[IndexedLookup | ScoreFloorFusion, ...]]]:
         digest = hashlib.sha256(self.graph().encode()).hexdigest()
         lookups = []
         self.schedule(lookups=lookups)
-        if any(lookups):
-            schedule = IndexedLookupSchedule(digest, tuple(lookups))
-            return schedule.graph_digest, schedule
-        return digest, None
+        fusion = tuple(tuple(slot for slot in stage if isinstance(slot, ScoreFloorFusion)) for stage in lookups)
+        indexed = tuple(tuple(slot for slot in stage if isinstance(slot, IndexedLookup)) for stage in lookups)
+        # Match the dealer's binding order: score material first, indexed material second.
+        if any(fusion):
+            digest = ScoreFusionSchedule(digest, fusion).graph_digest
+        if any(indexed):
+            digest = IndexedLookupSchedule(digest, indexed).graph_digest
+        return digest, lookups
 
-    def schedule(self, *, lookups: list[tuple[IndexedLookup, ...]] | None = None):
+    def schedule(self, *, lookups: list[tuple[IndexedLookup | ScoreFloorFusion, ...]] | None = None):
         """Return floor and multiplication stages; optionally append typed lookup stages."""
         stages = []
         lookup_stages = []
         for start in range(self.decisions):
             stop = start + 1
             floors, products = [], {}
-            layer_lookups: list[IndexedLookup] = []
+            layer_lookups: list[IndexedLookup | ScoreFloorFusion] = []
             for index, layer in enumerate(self.layers):
                 shifts, pairs = layer.schedule(
                     f"layer{index}", start, stop,
@@ -118,9 +123,11 @@ class VocabularyFeedbackPlan:
                 )
                 floors.extend(shifts)
                 products.update(pairs)
-            if any(not isinstance(slot, IndexedLookup) for slot in layer_lookups):
-                raise SharedMPCError("serial vocabulary feedback requires indexed layer lookups")
-            shifts, pairs = self._selector(stop).schedule(f"vocabulary.{stop}")
+            if not self.vocabulary.single_opening and any(isinstance(slot, ScoreFloorFusion) for slot in layer_lookups):
+                raise SharedMPCError("serial score fusion requires single-opening vocabulary delivery")
+            selector = self._selector(stop)
+            shifts, pairs = selector.schedule(f"vocabulary.{stop}")
+            layer_lookups.extend(selector.winner_move_lookup_slots(f"vocabulary.{stop}"))
             floors.extend(shifts)
             products.update(pairs)
             stages.append((floors, products))
@@ -159,9 +166,13 @@ class NetworkVocabularyFeedback:
             digest, lookup_schedule = plan._graph_binding()
             if digest != peer.state.commitment.graph_fingerprint:
                 raise SharedMPCError("vocabulary feedback graph differs from peer commitment")
-            if lookup_schedule is not None:
-                for stage in lookup_schedule.stages:
-                    for slot in stage:
+            for stage in lookup_schedule:
+                for slot in stage:
+                    if isinstance(slot, ScoreFloorFusion):
+                        if party.score_fusion is None:
+                            raise SharedMPCError("vocabulary feedback lacks admitted score fusion")
+                        party.score_fusion.check(slot)
+                    else:
                         party.check_indexed_lookup(slot)
             if plan.vocabulary.algorithm == "radix_fss" and not plan.vocabulary.single_opening:
                 source = party.preprocessing
@@ -170,9 +181,11 @@ class NetworkVocabularyFeedback:
                 source.check_comparisons(party, tuple(slot for stage in plan.comparison_schedule() for slot in stage))
             for stop in range(1, plan.decisions + 1):
                 selector = plan._selector(stop)
-                selector.check_single_opening(party, f"vocabulary.{stop}")
+                operation = f"vocabulary.{stop}"
+                selector.check_single_opening(party, operation)
+                selector.check_winner_move_material(party, operation)
                 selector.check_move_budget(
-                    f"vocabulary.{stop}", session_id=party.runtime.session_id,
+                    operation, session_id=party.runtime.session_id,
                     max_opening_elements=party.max_opening_elements, max_payload_bytes=peer.max_payload_bytes,
                 )
             self._head = SharedOutputHeadParty(party.runtime, plan.head_weight)
